@@ -82,6 +82,7 @@ func main() {
 	sess, err := unish.NewSession(
 		unish.WithWorkDir("/path/to/workspace"),
 		unish.WithJail(jail),
+		unish.WithArgs("arg1", "arg2"),
 		unish.WithScrubEnv("*_SECRET*", "*_TOKEN", "AWS_*"),
 	)
 	if err != nil {
@@ -96,10 +97,14 @@ func main() {
 ```
 
 Each `*unish.Session` maintains isolated working directory, shell & exported
-variables, functions, aliases, `umask`, `$?`, `<(cmd)` / `>(cmd)` process
-substitutions, and per-session background jobs (`&`, `jobs`, `fg`, `bg`,
-`wait`, `kill %1`), so dozens of multi-tenant sessions can run concurrently in
-one Go process.
+variables, positional parameters (`WithArgs`, `SetArgs`, `ExecOptions.Args`),
+functions, aliases, `umask`, `$?`, `<(cmd)` / `>(cmd)` process substitutions,
+and per-session background jobs (`&`, `jobs`, `fg`, `bg`, `wait`, `kill %1`),
+so dozens of multi-tenant sessions can run concurrently in one Go process.
+Multi-call binaries that embed `unish` as a subcommand can also call
+`unish.RunCLIWith(ctx, unish.CLIConfig{...})` with explicit stdio, working
+directory, environment, and `Jail`/`CapabilityHook` without mutating global
+process state.
 
 ## JSONL Stdio Harness Mode (`unish --harness`)
 

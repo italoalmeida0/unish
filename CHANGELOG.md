@@ -1,5 +1,81 @@
 # Changelog
 
+## 1.3.0 — 2026-12-19
+
+### Added
+
+- **Positional parameters on `Session` (`WithArgs`, `Session.Args`,
+  `Session.SetArgs`, `ExecOptions.Args`).** Configure or replace shell
+  positional parameters (`$1..$N`) natively without manual shell-quoting of
+  `set -- ...`.
+- **Context-scoped embedded CLI entrypoint (`RunCLIWith`, `CLIConfig`).**
+  Invoke the full `unish` CLI (`-c`, script files, stdin, `$0`/`$1..$N`,
+  `--jail*` flags, `--harness`, or pre-built `Jail`/`CapabilityHook`) with
+  explicit `context.Context`, stdio, working directory, environment, and
+  optional multi-call `SelfExecArgs` without mutating process-global flags or
+  CLI mode state.
+- **Speculative probe signaling (`AccessRequest.Speculative`).** Internal
+  best-effort metadata probes (`ls -la`/`ls -ia` on `..` and hidden-entry
+  filtering, `rg` parent-directory `.gitignore` discovery, and bare-command
+  `PATH` resolution) are marked `Speculative: true` so `Jail` and interactive
+  `Approver` callbacks fail closed silently without triggering spurious prompts
+  or polluting `ExecResult.Denials`.
+
+### Security
+
+- **Windows NTFS & Win32 prefix jail hardening.** Hardened `normalizeWinVerbatim`
+  for case-insensitive `\\?\UNC\`, `\\.\UNC\`, `//?/UNC/`, `//./UNC/`,
+  `\\.\C:\`, `//?/C:/`, and `//./C:/` prefixes, and added NTFS Alternate Data
+  Stream (`file::$DATA`, `file:stream`) and trailing dot/space (`file.`,
+  `file `) normalization in `Jail` path and binary-deny evaluation so `PathRule`
+  and `DenyBinaries` rules cannot be bypassed on NTFS.
+- **Network SSRF hardening.** Extended `parseNormalizedIP` to decode legacy
+  `inet_aton` IPv4 encodings (hex `0x7f000001`, integer `2130706433`, shorthand
+  `127.1`, octal `0177.0.0.1`), dial/bind canonical IPs rather than raw host
+  strings, expanded `BlockPrivateLAN` to cover `192.0.0.0/24`, `198.18.0.0/15`,
+  `224.0.0.0/4`, `240.0.0.0/4`, `ff00::/8`, `64:ff9b:1::/48`, `100::/64`, and
+  cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`,
+  `instance-data`) prior to DNS lookup, and suppressed unrestricted OS DNS
+  lookups in `hostname -f` when a `CapabilityHook` is active.
+- **MSYS path & session `/tmp` isolation on Windows.** Fixed `msysPathInline`
+  so `/cygdrive/cat/...` is not corrupted into `C:\at\...`, collapsed repeated
+  slashes in `/c//sub` and `/cygdrive/c//sub`, left UNC and Win32 device paths
+  untouched, removed eager host `%TEMP%\unish-log` directory creation during
+  mount-table loading, and honored per-session `TMPDIR` for `/tmp`, `/var/tmp`,
+  `/temp`, `/scratch`, and `fsCreateTemp`/`fsMkdirTemp`.
+
+### Fixed
+
+- **Bare-command `PATH` lookup under `ExecAllowlist` and `ExecAsk`.**
+  `Session` and jailed CLI invocations now resolve bare allowlisted or
+  ask-mode external binaries on `PATH` without requiring every system directory
+  in `ReadOnlyRoots` and without triggering interactive `OpStat` prompts on
+  non-matching `PATH` entries, while preserving explicit `PathRule` denies,
+  writable-root spoofing protection, and exit `126`/`OpExec` denials under
+  `ExecBuiltinsOnly`.
+- **Vendored `mvdan/sh` globbing (`expand/expand.go`).** Batched consecutive
+  literal path segments before calling `ReadDir2`, treated MSYS `/` paths as
+  absolute on Windows, skipped redundant intermediate `ReadDir2` before a
+  single-level glob, and handled `fs.ErrPermission`/`ENOTDIR` cleanly so
+  globbing inside jailed workspaces no longer probes ancestor directories above
+  the jail root.
+- **Eliminated spurious parent-directory `OpStat`/`OpList` probes & duplicate
+  denials.** Stopped `cp -r`/`mv` (`isSameOrSubdir`) from walking above the
+  source directory's ancestor, populated `AccessRequest.WorkDir` on all
+  filesystem requests, deduplicated `ExecResult.Denials` when a custom
+  `CapabilityHook` wraps `*Jail`, and memoized single-operation symlink path
+  approvals in `checkFS`/`checkFSNoFollowLeaf`/`checkExec`.
+- **Shell correctness & concurrency fixes.** Fixed `test -w` / `[ -w ]` on
+  directories on Unix (previously failed with `EISDIR`), updated `cat -E` /
+  `--show-ends` to render `CR+LF` endings as `^M$` (matching GNU coreutils
+  9.7+), translated MSYS/session paths in unjailed `Session.accessHandler`,
+  added Unix `ETXTBSY` retry and jailed `ENOEXEC` fallback to
+  `Session.runIsolatedExternal`, distinguished parent-context cancellation from
+  timeout expiration in `timeout`, added `interp.PrepareExecStdio` to `timeout`,
+  `env`/`nice`/`nohup`, and `xargs`, and removed global `lsColorMu`/`lsColorMode`
+  lock contention and global `standaloneCLIMode` races on non-interactive CLI
+  runs.
+
 ## 1.2.0 — 2026-11-14
 
 ### Added
