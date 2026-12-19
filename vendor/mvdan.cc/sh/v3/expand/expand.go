@@ -1456,12 +1456,16 @@ func pathSplit(path string) []string {
 	return strings.Split(path, "/")
 }
 
+func isAbsGlobPath(p string) bool {
+	return filepath.IsAbs(p) || strings.HasPrefix(p, "/")
+}
+
 func (cfg *Config) glob(base, pat string) ([]string, error) {
 	parts := pathSplit(pat)
 	matches := []string{""}
-	if filepath.IsAbs(pat) {
+	if isAbsGlobPath(pat) {
 		if parts[0] == "" {
-			// unix-like
+			// unix-like (and MSYS /c/... paths on Windows)
 			matches[0] = "/"
 		} else {
 			// windows (for some reason it won't work without the
@@ -1470,53 +1474,67 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 		}
 		parts = parts[1:]
 	}
-	// TODO: as an optimization, we could do chunks of the path all at once,
-	// like doing a single stat for "/foo/bar" in "/foo/bar/*".
 
-	// TODO: Another optimization would be to reduce the number of ReadDir2 calls.
-	// For example, /foo/* can end up doing one duplicate call:
-	//
-	//    ReadDir2("/foo") to ensure that "/foo/" exists and only matches a directory
-	//    ReadDir2("/foo") glob "*"
-
-	for i, part := range parts {
+	for i := 0; i < len(parts); i++ {
+		part := parts[i]
 		// Keep around for debugging.
 		// log.Printf("matches %q part %d %q", matches, i, part)
 
 		wantDir := i < len(parts)-1
 		switch {
 		case part == "", part == ".", part == "..":
-			for i, dir := range matches {
-				matches[i] = pathJoin2(dir, part)
+			for j, dir := range matches {
+				matches[j] = pathJoin2(dir, part)
 			}
 			continue
 		case !pattern.HasMeta(part, 0):
+			// Batch consecutive literal path components (e.g. C:/Users/.../scratch
+			// or /c/Users/.../scratch) so glob expansion never calls ReadDir2 on
+			// every ancestor directory on its way down to the target directory,
+			// matching POSIX glob(3) semantics and avoiding spurious OpList checks
+			// on unjailed or protected ancestor directories.
+			end := i
+			for end+1 < len(parts) {
+				next := parts[end+1]
+				if next == "" || next == "." || next == ".." || (next == "**" && cfg.GlobStar) || pattern.HasMeta(next, 0) {
+					break
+				}
+				end++
+			}
+			chunk := strings.Join(parts[i:end+1], "/")
+			wantDir = end < len(parts)-1
+			i = end
+			// If the immediately following segment is a single-level glob pattern,
+			// globDir will call ReadDir2 on this exact directory next, so skip the
+			// redundant intermediate ReadDir2 probe here.
+			nextIsSingleGlob := i+1 < len(parts) && pattern.HasMeta(parts[i+1], 0) && !(parts[i+1] == "**" && cfg.GlobStar)
+			if nextIsSingleGlob {
+				for j, dir := range matches {
+					matches[j] = pathJoin2(dir, chunk)
+				}
+				continue
+			}
 			var newMatches []string
 			for _, dir := range matches {
 				match := dir
-				if !filepath.IsAbs(match) {
+				if !isAbsGlobPath(match) {
 					match = filepath.Join(base, match)
 				}
-				match = pathJoin2(match, part)
-				// We can't use [Config.ReadDir2] on the parent and match the directory
-				// entry by name, because short paths on Windows break that.
-				// Our only option is to [Config.ReadDir2] on the directory entry itself,
-				// which can be wasteful if we only want to see if it exists,
-				// but at least it's correct in all scenarios.
+				match = pathJoin2(match, chunk)
 				if _, err := cfg.callReadDir(match); err != nil {
 					if errors.Is(err, syscall.ENOTDIR) {
 						// Reading a regular file as a directory.
 						// Note that on Windows this error also satisfies
 						// [fs.ErrNotExist], so it must be checked first;
 						// see https://github.com/golang/go/issues/46734.
-					} else if errors.Is(err, fs.ErrNotExist) {
-						continue // simply doesn't exist
+					} else if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+						continue // simply doesn't exist or denied
 					}
 					if wantDir {
 						continue // exists but not a directory
 					}
 				}
-				newMatches = append(newMatches, pathJoin2(dir, part))
+				newMatches = append(newMatches, pathJoin2(dir, chunk))
 			}
 			matches = newMatches
 			continue
@@ -1569,6 +1587,9 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 		for _, dir := range matches {
 			newMatches, err = cfg.globDir(base, dir, matcher, wantDir, newMatches)
 			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR) {
+					continue
+				}
 				return nil, err
 			}
 		}
@@ -1586,7 +1607,7 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 
 func (cfg *Config) globDir(base, dir string, matcher func(string) bool, wantDir bool, matches []string) ([]string, error) {
 	fullDir := dir
-	if !filepath.IsAbs(dir) {
+	if !isAbsGlobPath(dir) {
 		fullDir = filepath.Join(base, dir)
 	}
 	infos, err := cfg.callReadDir(fullDir)
@@ -1604,7 +1625,11 @@ func (cfg *Config) globDir(base, dir string, matcher func(string) bool, wantDir 
 			// does not follow symlinks for each of the directory entries.
 			// ReadDir is somewhat wasteful here, as we only want its error result,
 			// but we could try to reuse its result as per the TODO in [Config.glob].
-			if _, err := cfg.callReadDir(filepath.Join(fullDir, info.Name())); err != nil {
+			subDir := filepath.Join(fullDir, info.Name())
+			if strings.HasPrefix(fullDir, "/") {
+				subDir = pathJoin2(fullDir, info.Name())
+			}
+			if _, err := cfg.callReadDir(subDir); err != nil {
 				continue
 			}
 		} else if !mode.IsDir() {
