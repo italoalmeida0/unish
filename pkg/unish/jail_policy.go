@@ -202,6 +202,19 @@ func recordContextDenial(ctx context.Context, req AccessRequest) {
 	}
 }
 
+func contextDenialCount(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if dc, ok := ctx.Value(denialCollectorKey{}).(*denialCollector); ok && dc != nil {
+		dc.mu.Lock()
+		n := len(dc.denials)
+		dc.mu.Unlock()
+		return n
+	}
+	return 0
+}
+
 func (dc *denialCollector) snapshot() []AccessRequest {
 	if dc == nil {
 		return nil
@@ -516,6 +529,34 @@ func (j *Jail) CheckAccess(ctx context.Context, req AccessRequest) error {
 	switch req.Op {
 	case OpRead, OpWrite, OpDelete, OpList, OpStat, OpChdir, OpLink:
 		dec, reason = j.evaluateFS(req)
+		if req.Op == OpStat && req.Speculative && isExecLookupProbe(ctx) && dec != DecisionAllow && !j.hasExplicitPathRuleDeny(req) {
+			execReq := AccessRequest{
+				Op:      OpExec,
+				Command: req.Command,
+				Path:    req.Path,
+				RawPath: req.RawPath,
+				Binary:  req.Path,
+				WorkDir: req.WorkDir,
+			}
+			execDec, _ := j.evaluateExec(execReq)
+			if execDec == DecisionAllow {
+				dec = DecisionAllow
+				reason = ""
+			} else if execDec == DecisionAsk {
+				if j.isGrantedInSession(execReq) {
+					dec = DecisionAllow
+					reason = ""
+				} else {
+					j.mu.Lock()
+					hasApprover := j.approver != nil
+					j.mu.Unlock()
+					if hasApprover {
+						dec = DecisionAllow
+						reason = ""
+					}
+				}
+			}
+		}
 	case OpNetConnect, OpNetListen:
 		dec, reason = j.evaluateNet(req)
 	case OpExec:
@@ -529,6 +570,17 @@ func (j *Jail) CheckAccess(ctx context.Context, req AccessRequest) error {
 	finalDec, finalReason, err := j.resolveDecision(ctx, req, dec, reason)
 	if err != nil {
 		return err
+	}
+
+	if req.Speculative {
+		if finalDec == DecisionDeny {
+			return &AccessDenialError{
+				Op:     req.Op,
+				Target: requestTarget(req),
+				Reason: finalReason,
+			}
+		}
+		return nil
 	}
 
 	j.mu.Lock()
@@ -570,6 +622,12 @@ func (j *Jail) resolveDecision(ctx context.Context, req AccessRequest, dec Decis
 		}
 		if j.isGrantedInSession(req) {
 			return DecisionAllowSession, reason, nil
+		}
+		if req.Speculative {
+			if reason == "" {
+				reason = defaultDenyReason(req.Op)
+			}
+			return DecisionDeny, reason, nil
 		}
 		j.mu.Lock()
 		approver := j.approver
@@ -819,17 +877,15 @@ func (j *Jail) evaluateFS(req AccessRequest) (Decision, string) {
 	if req.Path == "" {
 		return DecisionDeny, "empty path"
 	}
-	hostPath := resolveHostPath("", req.Path)
-	realPath, lexPath := canonicalizeForCheck(hostPath)
-
-	cands := []string{normalizeMatchPath(realPath)}
-	if nl := normalizeMatchPath(lexPath); nl != "" && nl != cands[0] {
-		cands = append(cands, nl)
+	cands := normalizedFSCandidates(req.Path)
+	if len(cands) == 0 {
+		return DecisionDeny, "empty path"
 	}
 
-	// Evaluate both real canonical path and lexical path; strictest decision wins
-	// (Deny > Ask > Allow) so neither symlink escape outside roots nor symlink
-	// alias of a denied workspace file can bypass policy.
+	// Evaluate real canonical path, lexical path, and (on Windows) NTFS
+	// ADS/trailing-dot-stripped variants; strictest decision wins
+	// (Deny > Ask > Allow) so neither symlink escapes nor NTFS aliases can
+	// bypass policy.
 	bestDec := DecisionAllow
 	bestReason := ""
 	first := true
@@ -842,15 +898,10 @@ func (j *Jail) evaluateFS(req AccessRequest) (Decision, string) {
 		}
 	}
 
-	// If OpLink carries a TargetPath, evaluate both realPath and lexPath for
-	// TargetPath as OpWrite and fold into bestDec via decisionSeverity.
+	// If OpLink carries a TargetPath, evaluate all variants for TargetPath as
+	// OpWrite and fold into bestDec via decisionSeverity.
 	if req.TargetPath != "" {
-		tReal, tLex := canonicalizeForCheck(resolveHostPath("", req.TargetPath))
-		tCands := []string{normalizeMatchPath(tReal)}
-		if tnl := normalizeMatchPath(tLex); tnl != "" && tnl != tCands[0] {
-			tCands = append(tCands, tnl)
-		}
-		for _, tc := range tCands {
+		for _, tc := range normalizedFSCandidates(req.TargetPath) {
 			decT, reasonT := j.evaluateNormalizedFS(OpWrite, tc)
 			if decisionSeverity(decT) > decisionSeverity(bestDec) {
 				bestDec = decT
@@ -859,6 +910,47 @@ func (j *Jail) evaluateFS(req AccessRequest) (Decision, string) {
 		}
 	}
 	return bestDec, bestReason
+}
+
+func normalizedFSCandidates(rawPath string) []string {
+	hostPath := resolveHostPath("", rawPath)
+	realPath, lexPath := canonicalizeForCheck(hostPath)
+	var cands []string
+	add := func(p string) {
+		np := normalizeMatchPath(p)
+		if np != "" && !slices.Contains(cands, np) {
+			cands = append(cands, np)
+		}
+		if runtime.GOOS == "windows" && np != "" {
+			if stripped := stripWinNTFSBypass(np); stripped != "" && stripped != np && !slices.Contains(cands, stripped) {
+				cands = append(cands, stripped)
+			}
+		}
+	}
+	add(realPath)
+	add(lexPath)
+	return cands
+}
+
+func (j *Jail) hasExplicitPathRuleDeny(req AccessRequest) bool {
+	if len(j.rules) == 0 || req.Path == "" {
+		return false
+	}
+	for _, cand := range normalizedFSCandidates(req.Path) {
+		for i := range j.rules {
+			r := &j.rules[i]
+			if r.raw.Decision != DecisionDeny {
+				continue
+			}
+			if len(r.ops) > 0 && !r.ops[req.Op] {
+				continue
+			}
+			if r.matches(cand) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func decisionSeverity(d Decision) int {
@@ -1021,9 +1113,12 @@ func (j *Jail) evaluateNet(req AccessRequest) (Decision, string) {
 		}
 	}
 
-	// 2. Enforce BlockPrivateLAN, unspecified-IP blocking, & DNS-rebinding
-	//    loopback protection on the resolved IP unless an explicit IP/CIDR
-	//    NetRule targeted that IP.
+	// 2. Enforce BlockPrivateLAN, cloud metadata hostnames, unspecified-IP
+	//    blocking, & DNS-rebinding loopback protection unless an explicit rule
+	//    targeted that destination.
+	if j.blockPrivateLAN && !matchedHostRule && !matchedIPRule && isCloudMetadataHostname(host) {
+		return DecisionDeny, fmt.Sprintf("cloud metadata hostname %q blocked by BlockPrivateLAN", host)
+	}
 	isRemoteHostname := host != "" && host != "localhost" && !isIPLiteralPattern(host)
 	if hasAddr && !matchedIPRule {
 		if isUnspecifiedOrThisNetAddr(addr) {
@@ -1131,7 +1226,7 @@ func (j *Jail) DialContext(ctx context.Context, cmdName, network, address string
 	// prompt an interactive Approver once per DialContext call.
 	ctx = withApprovalMemo(ctx)
 
-	// Case 1: Address already specifies a literal IP.
+	// Case 1: Address already specifies a literal IP (canonical or legacy IPv4).
 	if addr, ok := parseNormalizedIP(host); ok {
 		ipStr := addr.String()
 		if err := j.CheckAccess(ctx, AccessRequest{
@@ -1144,7 +1239,11 @@ func (j *Jail) DialContext(ctx context.Context, cmdName, network, address string
 		}); err != nil {
 			return nil, err
 		}
-		return j.rawDial(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+		dialHost := ipStr
+		if zone := extractIPZone(host); zone != "" {
+			dialHost += "%" + zone
+		}
+		return j.rawDial(ctx, network, net.JoinHostPort(dialHost, strconv.Itoa(port)))
 	}
 
 	// Case 2: Hostname. If static policy unconditionally denies with zero
@@ -1282,6 +1381,7 @@ func (j *Jail) isHardIPBlock(req AccessRequest) bool {
 
 func (j *Jail) canShortCircuitHostDeny(op AccessOp, proto, host string, port int) bool {
 	normHost := normalizeHostname(host)
+	matchedAllowRule := false
 	for i := range j.netRules {
 		r := &j.netRules[i]
 		if !r.matchesOpProtoPort(op, proto, port) {
@@ -1292,6 +1392,14 @@ func (j *Jail) canShortCircuitHostDeny(op AccessOp, proto, host string, port int
 				return true
 			}
 		}
+		if r.raw.Decision != DecisionDeny && !r.hasPrefix && r.hostPattern != "" {
+			if matchHostPattern(r.hostPattern, normHost, netip.Addr{}, false) {
+				matchedAllowRule = true
+			}
+		}
+	}
+	if j.blockPrivateLAN && !matchedAllowRule && isCloudMetadataHostname(normHost) {
+		return true
 	}
 
 	opDefault := j.netDefault
@@ -1430,19 +1538,24 @@ func (j *Jail) resolveAndCheckListenTargets(ctx context.Context, cmdName, networ
 		return []string{net.JoinHostPort("", strconv.Itoa(port))}, nil
 	}
 
-	// Literal IP address (e.g. "127.0.0.1:8080" or "0.0.0.0:8080").
+	// Literal IP address (e.g. "127.0.0.1:8080", "0.0.0.0:8080", or legacy IPv4).
 	if addr, ok := parseNormalizedIP(host); ok {
+		ipStr := addr.String()
 		if err := j.CheckAccess(ctx, AccessRequest{
 			Op:         OpNetListen,
 			Command:    cmdName,
 			Proto:      baseProto,
 			Host:       host,
 			Port:       port,
-			ResolvedIP: addr.String(),
+			ResolvedIP: ipStr,
 		}); err != nil {
 			return nil, err
 		}
-		return []string{net.JoinHostPort(host, strconv.Itoa(port))}, nil
+		bindHost := ipStr
+		if zone := extractIPZone(host); zone != "" {
+			bindHost += "%" + zone
+		}
+		return []string{net.JoinHostPort(bindHost, strconv.Itoa(port))}, nil
 	}
 
 	// Hostname: if static policy unconditionally denies with zero matching
@@ -1565,6 +1678,16 @@ func (j *Jail) evaluateExec(req AccessRequest) (Decision, string) {
 		if nb != "" && !slices.Contains(denyBaseCands, nb) {
 			denyBaseCands = append(denyBaseCands, nb)
 		}
+		if runtime.GOOS == "windows" && np != "" {
+			if stripped := stripWinNTFSBypass(np); stripped != "" && stripped != np {
+				if !slices.Contains(denyPathCands, stripped) {
+					denyPathCands = append(denyPathCands, stripped)
+				}
+				if sb := normalizeBinBase(filepath.Base(stripped)); sb != "" && !slices.Contains(denyBaseCands, sb) {
+					denyBaseCands = append(denyBaseCands, sb)
+				}
+			}
+		}
 	}
 
 	addAllowCand := func(p string, allowBase bool) {
@@ -1684,6 +1807,48 @@ func normalizeMatchPath(p string) string {
 		s = strings.ToLower(s)
 	}
 	return s
+}
+
+// stripWinNTFSBypass normalizes Windows NTFS path-matching bypass forms on a
+// slash-separated path:
+//   - Alternate Data Stream suffixes on components (e.g. ".env::$DATA", ".env:stream")
+//   - Trailing ASCII dots and spaces on components (e.g. ".env.", ".env ")
+//
+// Drive roots such as "c:" at index 0 and "." / ".." traversal segments are preserved.
+func stripWinNTFSBypass(normSlashPath string) string {
+	if normSlashPath == "" {
+		return ""
+	}
+	parts := strings.Split(normSlashPath, "/")
+	changed := false
+	for i, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if i == 0 && len(seg) == 2 && isASCIILetter(seg[0]) && seg[1] == ':' {
+			continue
+		}
+		orig := seg
+		if colon := strings.IndexByte(seg, ':'); colon >= 0 {
+			seg = seg[:colon]
+		}
+		trimmed := strings.TrimRight(seg, ". ")
+		if trimmed != "" {
+			seg = trimmed
+		}
+		if seg != orig {
+			parts[i] = seg
+			changed = true
+		}
+	}
+	if !changed {
+		return normSlashPath
+	}
+	out := strings.Join(parts, "/")
+	if len(out) > 1 && strings.HasSuffix(out, "/") && !(len(out) == 3 && out[1] == ':' && out[2] == '/') {
+		out = strings.TrimSuffix(out, "/")
+	}
+	return out
 }
 
 func isWithinNormalizedRoot(cand, root string) bool {
@@ -2045,6 +2210,16 @@ func normalizeHostname(h string) string {
 	return strings.ToLower(h)
 }
 
+func extractIPZone(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		return s[i+1:]
+	}
+	return ""
+}
+
 func parseNormalizedIP(s string) (netip.Addr, bool) {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "[")
@@ -2052,11 +2227,116 @@ func parseNormalizedIP(s string) (netip.Addr, bool) {
 	if i := strings.IndexByte(s, '%'); i >= 0 {
 		s = s[:i]
 	}
-	addr, err := netip.ParseAddr(s)
-	if err != nil {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap(), true
+	}
+	if addr, ok := parseLegacyIPv4(s); ok {
+		return addr, true
+	}
+	return netip.Addr{}, false
+}
+
+// parseLegacyIPv4 parses non-canonical BSD/inet_aton IPv4 literal notations
+// (hex "0x7f000001", integer "2130706433", shorthand "127.1", octal "0177.0.0.1",
+// and mixed forms) into a canonical IPv4 netip.Addr so SSRF policies cannot be
+// bypassed with obfuscated IP literals.
+func parseLegacyIPv4(s string) (netip.Addr, bool) {
+	if s == "" {
 		return netip.Addr{}, false
 	}
-	return addr.Unmap(), true
+	parts := strings.Split(s, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	var vals [4]uint64
+	for i, part := range parts {
+		v, ok := parseLegacyIPv4Part(part)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(parts) {
+	case 1:
+		if vals[0] > 0xFFFFFFFF {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xFF || vals[1] > 0xFFFFFF {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xFF || vals[1] > 0xFF || vals[2] > 0xFFFF {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xFF || vals[1] > 0xFF || vals[2] > 0xFF || vals[3] > 0xFF {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{
+		byte(ip >> 24),
+		byte(ip >> 16),
+		byte(ip >> 8),
+		byte(ip),
+	}), true
+}
+
+func parseLegacyIPv4Part(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		base = 16
+		digits = part[2:]
+		if digits == "" {
+			return 0, false
+		}
+	} else if len(part) > 1 && part[0] == '0' {
+		base = 8
+		digits = part[1:]
+	}
+	var val uint64
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case base == 16 && c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case base == 16 && c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, false
+		}
+		if d >= uint64(base) {
+			return 0, false
+		}
+		if val > (0xFFFFFFFF-d)/uint64(base) {
+			return 0, false
+		}
+		val = val*uint64(base) + d
+	}
+	return val, true
+}
+
+func isCloudMetadataHostname(normHost string) bool {
+	if normHost == "" {
+		return false
+	}
+	switch normHost {
+	case "metadata.google.internal", "metadata.goog", "instance-data":
+		return true
+	}
+	return strings.HasSuffix(normHost, ".metadata.google.internal")
 }
 
 func isIPLiteralPattern(pat string) bool {
@@ -2091,22 +2371,29 @@ func matchHostPattern(pat, host string, addr netip.Addr, hasAddr bool) bool {
 }
 
 var (
-	prefixThisNetV4   = netip.MustParsePrefix("0.0.0.0/8")
-	prefixRFC1918_10  = netip.MustParsePrefix("10.0.0.0/8")
-	prefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
-	prefixRFC1918_172 = netip.MustParsePrefix("172.16.0.0/12")
-	prefixRFC1918_192 = netip.MustParsePrefix("192.168.0.0/16")
-	prefixLinkLocalV4 = netip.MustParsePrefix("169.254.0.0/16")
-	prefixIPv6ULA     = netip.MustParsePrefix("fc00::/7")
-	prefixIPv6LinkLoc = netip.MustParsePrefix("fe80::/10")
-	prefixNAT64       = netip.MustParsePrefix("64:ff9b::/96")
+	prefixThisNetV4     = netip.MustParsePrefix("0.0.0.0/8")
+	prefixRFC1918_10    = netip.MustParsePrefix("10.0.0.0/8")
+	prefixCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
+	prefixRFC1918_172   = netip.MustParsePrefix("172.16.0.0/12")
+	prefixIETFProtoV4   = netip.MustParsePrefix("192.0.0.0/24")
+	prefixRFC1918_192   = netip.MustParsePrefix("192.168.0.0/16")
+	prefixLinkLocalV4   = netip.MustParsePrefix("169.254.0.0/16")
+	prefixBenchmarkV4   = netip.MustParsePrefix("198.18.0.0/15")
+	prefixMulticastV4   = netip.MustParsePrefix("224.0.0.0/4")
+	prefixReservedV4    = netip.MustParsePrefix("240.0.0.0/4")
+	prefixIPv6ULA       = netip.MustParsePrefix("fc00::/7")
+	prefixIPv6LinkLoc   = netip.MustParsePrefix("fe80::/10")
+	prefixIPv6Multicast = netip.MustParsePrefix("ff00::/8")
+	prefixIPv6Discard   = netip.MustParsePrefix("100::/64")
+	prefixNAT64         = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64Local    = netip.MustParsePrefix("64:ff9b:1::/48")
 )
 
 func isPrivateOrLinkLocalLAN(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
-	if addr.Is6() && prefixNAT64.Contains(addr) {
+	if addr.Is6() && (prefixNAT64.Contains(addr) || prefixNAT64Local.Contains(addr)) {
 		return true
 	}
 	u := addr.Unmap()
@@ -2114,12 +2401,19 @@ func isPrivateOrLinkLocalLAN(addr netip.Addr) bool {
 		return prefixRFC1918_10.Contains(u) ||
 			prefixCGNAT.Contains(u) ||
 			prefixRFC1918_172.Contains(u) ||
+			prefixIETFProtoV4.Contains(u) ||
 			prefixRFC1918_192.Contains(u) ||
-			prefixLinkLocalV4.Contains(u)
+			prefixLinkLocalV4.Contains(u) ||
+			prefixBenchmarkV4.Contains(u) ||
+			prefixMulticastV4.Contains(u) ||
+			prefixReservedV4.Contains(u)
 	}
 	return prefixIPv6ULA.Contains(u) ||
 		prefixIPv6LinkLoc.Contains(u) ||
-		prefixNAT64.Contains(u)
+		prefixIPv6Multicast.Contains(u) ||
+		prefixIPv6Discard.Contains(u) ||
+		prefixNAT64.Contains(u) ||
+		prefixNAT64Local.Contains(u)
 }
 
 func isLoopbackAddr(addr netip.Addr) bool {

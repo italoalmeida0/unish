@@ -82,6 +82,7 @@ type SessionConfig struct {
 	EnvMap     map[string]string
 	InheritEnv bool
 	ScrubEnv   []string
+	Args       []string // initial positional parameters ($1, $2, ...)
 	Jail       *Jail
 	Hook       CapabilityHook
 	Stdin      io.Reader
@@ -104,6 +105,9 @@ func WithConfig(cfg SessionConfig) SessionOption {
 		}
 		if len(cfg.ScrubEnv) > 0 {
 			dst.ScrubEnv = append([]string(nil), cfg.ScrubEnv...)
+		}
+		if len(cfg.Args) > 0 {
+			dst.Args = append([]string(nil), cfg.Args...)
 		}
 	}
 }
@@ -203,6 +207,14 @@ func WithStderr(w io.Writer) SessionOption {
 	}
 }
 
+// WithArgs sets the initial shell positional parameters ($1, $2, ...) for the
+// Session without requiring manual shell-quoting of `set -- ...`.
+func WithArgs(args ...string) SessionOption {
+	return func(c *SessionConfig) {
+		c.Args = append([]string(nil), args...)
+	}
+}
+
 // ExecOptions configures a single Session.ExecWith invocation.
 type ExecOptions struct {
 	Stdin   io.Reader
@@ -210,6 +222,7 @@ type ExecOptions struct {
 	Stderr  io.Writer
 	WorkDir string
 	Env     map[string]string
+	Args    []string // if non-nil, replaces positional parameters ($1, $2, ...)
 	Timeout time.Duration
 }
 
@@ -338,7 +351,7 @@ func NewSession(opts ...SessionOption) (*Session, error) {
 	s.umask.Store(0o022)
 	s.storeCwd(workDir)
 
-	r, err := interp.New(
+	runnerOpts := []interp.RunnerOption{
 		interp.Env(expand.ListEnviron(envPairs...)),
 		interp.Dir(workDir),
 		interp.StdIO(s.stdinProxy, s.stdoutProxy, s.stderrProxy),
@@ -354,7 +367,11 @@ func NewSession(opts ...SessionOption) (*Session, error) {
 			extraHandler,
 		),
 		interp.ProcSubstHandler(procSubstHandler),
-	)
+	}
+	if len(cfg.Args) > 0 {
+		runnerOpts = append(runnerOpts, interp.Params(append([]string{"--"}, cfg.Args...)...))
+	}
+	r, err := interp.New(runnerOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +546,31 @@ func (s *Session) SetUmask(mask int) error {
 		return fmt.Errorf("unish: invalid umask %04o", mask)
 	}
 	s.umask.Store(int32(mask))
+	return nil
+}
+
+// Args returns a copy of the Session's current positional parameters ($1, $2, ...).
+func (s *Session) Args() []string {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	if s.runner == nil || len(s.runner.Params) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.runner.Params...)
+}
+
+// SetArgs replaces the Session's positional parameters ($1, $2, ...).
+func (s *Session) SetArgs(args ...string) error {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	if s.isClosed() {
+		return ErrSessionClosed
+	}
+	if len(args) == 0 {
+		s.runner.Params = nil
+		return nil
+	}
+	s.runner.Params = append([]string(nil), args...)
 	return nil
 }
 
@@ -960,6 +1002,14 @@ func (s *Session) ExecWith(ctx context.Context, script string, opts ExecOptions)
 		}
 	}
 
+	if opts.Args != nil {
+		if len(opts.Args) == 0 {
+			s.runner.Params = nil
+		} else {
+			s.runner.Params = append([]string(nil), opts.Args...)
+		}
+	}
+
 	inReader := opts.Stdin
 	if inReader == nil {
 		inReader = s.defaultStdin
@@ -1060,7 +1110,8 @@ func (s *Session) openHandler(ctx context.Context, path string, flag int, perm o
 		return sharedDevNull, nil
 	}
 	mc := interp.HandlerCtx(ctx)
-	if rwc, ok, err := tryOpenActiveProcSubst(ctx, resolveHostPath(mc.Dir, path), flag); ok {
+	ctx = withEnvTempDir(ctx, mc)
+	if rwc, ok, err := tryOpenActiveProcSubst(ctx, resolveHostPathCtx(ctx, mc.Dir, path), flag); ok {
 		if err != nil {
 			return nil, ensurePathError("open", path, err)
 		}
@@ -1089,6 +1140,7 @@ func ensurePathError(op, path string, err error) error {
 
 func (s *Session) readDirHandler(ctx context.Context, path string) ([]fs.DirEntry, error) {
 	hc := interp.HandlerCtx(ctx)
+	ctx = withEnvTempDir(ctx, hc)
 	return fsReadDir(ctx, hc.Dir, "glob", path)
 }
 
@@ -1128,6 +1180,20 @@ func grantChdirApprovalTicket(ctx context.Context, normPath string) {
 	tk.statRem++
 	tk.accessRem++
 	st.mu.Unlock()
+}
+
+func hasChdirApprovalTickets(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	st, ok := ctx.Value(chdirApprovalStoreKey{}).(*chdirApprovalStore)
+	if !ok || st == nil {
+		return false
+	}
+	st.mu.Lock()
+	n := len(st.tickets)
+	st.mu.Unlock()
+	return n > 0
 }
 
 func consumeChdirStatApproval(ctx context.Context, normPath string) bool {
@@ -1235,18 +1301,21 @@ func runIsolatedPrintenv(hc interp.HandlerContext, args []string) error {
 
 func (s *Session) statHandler(ctx context.Context, path string, followSymlinks bool) (fs.FileInfo, error) {
 	hc := interp.HandlerCtx(ctx)
+	ctx = withEnvTempDir(ctx, hc)
 	if testDevNodes[strings.ToLower(path)] {
-		if fi, err := os.Stat(resolveHostPath(hc.Dir, path)); err == nil {
+		if fi, err := os.Stat(resolveHostPathCtx(ctx, hc.Dir, path)); err == nil {
 			return fi, nil
 		}
 		return synthDevFileInfo{name: filepath.Base(path)}, nil
 	}
-	realP, _ := canonicalizeForCheck(resolveHostPath(hc.Dir, path))
-	if consumeChdirStatApproval(ctx, normalizeMatchPath(realP)) {
-		if !followSymlinks {
-			return os.Lstat(realP)
+	if hasChdirApprovalTickets(ctx) {
+		realP, _ := canonicalizeForCheck(resolveHostPathCtx(ctx, hc.Dir, path))
+		if consumeChdirStatApproval(ctx, normalizeMatchPath(realP)) {
+			if !followSymlinks {
+				return os.Lstat(realP)
+			}
+			return os.Stat(realP)
 		}
-		return os.Stat(realP)
 	}
 	if !followSymlinks {
 		return fsLstat(ctx, hc.Dir, "stat", path)
@@ -1255,12 +1324,13 @@ func (s *Session) statHandler(ctx context.Context, path string, followSymlinks b
 }
 
 func (s *Session) accessHandler(ctx context.Context, path string, mode interp.AccessMode) error {
-	if CapabilityHookFromContext(ctx) == nil {
-		return interp.DefaultAccessHandler()(ctx, path, mode)
-	}
 	hc := interp.HandlerCtx(ctx)
-	if mode == interp.AccessExec {
-		realP, _ := canonicalizeForCheck(resolveHostPath(hc.Dir, path))
+	ctx = withEnvTempDir(ctx, hc)
+	if CapabilityHookFromContext(ctx) == nil {
+		return interp.DefaultAccessHandler()(ctx, resolveHostPathCtx(ctx, hc.Dir, path), mode)
+	}
+	if mode == interp.AccessExec && hasChdirApprovalTickets(ctx) {
+		realP, _ := canonicalizeForCheck(resolveHostPathCtx(ctx, hc.Dir, path))
 		if consumeChdirAccessApproval(ctx, normalizeMatchPath(realP)) {
 			return interp.DefaultAccessHandler()(ctx, realP, mode)
 		}
@@ -1292,7 +1362,7 @@ func (s *Session) accessHandler(ctx context.Context, path string, mode interp.Ac
 				return err
 			}
 		} else {
-			checkedPath = resolveHostPath(hc.Dir, path)
+			checkedPath = resolveHostPathCtx(ctx, hc.Dir, path)
 		}
 	}
 	if checkedPath == "" {
@@ -1314,6 +1384,7 @@ func (s *Session) callHandler(ctx context.Context, args []string) ([]string, err
 	}
 
 	hc := interp.HandlerCtx(ctx)
+	ctx = withEnvTempDir(ctx, hc)
 	switch args[0] {
 	case "umask":
 		return s.handleSessionUmaskCall(hc, args)
@@ -1779,7 +1850,7 @@ func (s *Session) handleJailedHashCall(ctx context.Context, hc interp.HandlerCon
 
 func (s *Session) handleSessionCdCall(ctx context.Context, hc interp.HandlerContext, cdArgs []string, prefix []string) ([]string, error) {
 	if runtime.GOOS == "windows" {
-		cdArgs = rewriteWindowsMSYSCdArgs(cdArgs)
+		cdArgs = rewriteWindowsMSYSCdArgs(ctx, hc.Dir, cdArgs)
 	}
 	if CapabilityHookFromContext(ctx) != nil {
 		if target, ok := resolveCdTargetArg(hc, cdArgs); ok {
@@ -1793,7 +1864,7 @@ func (s *Session) handleSessionCdCall(ctx context.Context, hc interp.HandlerCont
 				grantChdirApprovalTicket(ctx, normalizeMatchPath(realDir))
 			}
 			if cdArgs[0] == "pushd" {
-				cdArgs = rewriteFirstDirOperand(cdArgs, resolveHostPath(hc.Dir, target))
+				cdArgs = rewriteFirstDirOperand(cdArgs, resolveHostPathCtx(ctx, hc.Dir, target))
 			}
 		}
 	}
@@ -1848,7 +1919,7 @@ func splitPlainCommandBuiltin(args []string) (prefix []string, sub []string, ok 
 	return nil, nil, false
 }
 
-func rewriteWindowsMSYSCdArgs(args []string) []string {
+func rewriteWindowsMSYSCdArgs(ctx context.Context, dir string, args []string) []string {
 	var copied []string
 	endOpts := false
 	rewrote := false
@@ -1864,11 +1935,12 @@ func rewriteWindowsMSYSCdArgs(args []string) []string {
 			}
 		}
 		if !rewrote && a != "" && a != "-" && (a[0] == '/' || a[0] == '\\') {
-			if w, ok := msysPath(a); ok {
+			resolved := resolveHostPathCtx(ctx, dir, a)
+			if resolved != a {
 				if copied == nil {
 					copied = slices.Clone(args)
 				}
-				copied[i] = w
+				copied[i] = resolved
 				rewrote = true
 			}
 		}
@@ -2245,6 +2317,7 @@ func (s *Session) execMiddleware(next interp.ExecHandlerFunc) interp.ExecHandler
 			return next(ctx, args)
 		}
 		hc := interp.HandlerCtx(ctx)
+		ctx = withEnvTempDir(ctx, hc)
 		if interp.IsBuiltin(args[0]) || hc.HasFunc(args[0]) {
 			return next(ctx, args)
 		}
@@ -2291,7 +2364,7 @@ func (s *Session) execMiddleware(next interp.ExecHandlerFunc) interp.ExecHandler
 		var execTarget string
 		if hook != nil {
 			if strings.ContainsAny(args[0], `/\`) || filepath.IsAbs(args[0]) {
-				hostCandidate := resolveHostPath(hc.Dir, args[0])
+				hostCandidate := resolveHostPathCtx(ctx, hc.Dir, args[0])
 				checked, cerr := checkExec(withApprovalMemo(ctx), args[0], hostCandidate, args, hc.Dir)
 				if cerr != nil {
 					if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) {
@@ -2325,8 +2398,27 @@ func (s *Session) execMiddleware(next interp.ExecHandlerFunc) interp.ExecHandler
 				}
 				execTarget = checked
 			} else {
-				resolvedPath, lookErr := s.lookPathJailed(ctx, hc, args[0], args[0])
+				resolvedPath, lookErr := s.lookPathJailed(withSpeculativeExecLookup(ctx), hc, args[0], args[0])
 				if lookErr != nil {
+					if s.jail != nil {
+						execDec, _ := s.jail.evaluateExec(AccessRequest{
+							Op:      OpExec,
+							Command: args[0],
+							Path:    args[0],
+							RawPath: args[0],
+							Binary:  args[0],
+							WorkDir: hc.Dir,
+						})
+						if execDec == DecisionDeny {
+							if _, cerr := checkExec(withApprovalMemo(ctx), args[0], args[0], args, hc.Dir); cerr != nil {
+								if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) {
+									return cerr
+								}
+								fmt.Fprintf(hc.Stderr, "%s: %v\n", args[0], cerr)
+								return interp.ExitStatus(126)
+							}
+						}
+					}
 					fmt.Fprintf(hc.Stderr, "%s: command not found\n", args[0])
 					return interp.ExitStatus(127)
 				}
@@ -2441,15 +2533,33 @@ func sessionWindowsExecCandidates(hc interp.HandlerContext, base string) []strin
 }
 
 func (s *Session) runIsolatedExternal(ctx context.Context, hc interp.HandlerContext, binPath string, args []string) error {
-	cmd := exec.CommandContext(ctx, binPath, args[1:]...)
-	cmd.Dir = hc.Dir
-	cmd.Stdin = hc.Stdin
-	cmd.Stdout = hc.Stdout
-	cmd.Stderr = hc.Stderr
-	cmd.Env = s.execChildEnv(hc)
-	afterStart, afterWait := interp.PrepareExecStdio(cmd)
-	if err := cmd.Start(); err != nil {
+	newCmd := func() (*exec.Cmd, func(), func()) {
+		c := exec.CommandContext(ctx, binPath, args[1:]...)
+		c.Dir = hc.Dir
+		c.Stdin = hc.Stdin
+		c.Stdout = hc.Stdout
+		c.Stderr = hc.Stderr
+		c.Env = s.execChildEnv(hc)
+		as, aw := interp.PrepareExecStdio(c)
+		return c, as, aw
+	}
+	cmd, afterStart, afterWait := newCmd()
+	err := cmd.Start()
+	for delay := time.Millisecond; runtime.GOOS != "windows" && errors.Is(err, syscall.ETXTBSY) && delay < 300*time.Millisecond; delay *= 2 {
 		afterWait()
+		time.Sleep(delay)
+		cmd, afterStart, afterWait = newCmd()
+		err = cmd.Start()
+	}
+	if err != nil {
+		afterWait()
+		if runtime.GOOS != "windows" && errors.Is(err, syscall.ENOEXEC) {
+			hc.ReportBgStart(0)
+			if CapabilityHookFromContext(ctx) != nil {
+				return runJailedENOEXEC(ctx, hc, binPath, args)
+			}
+			return runExtraJailedENOEXEC(ctx, hc, binPath, args)
+		}
 		fmt.Fprintf(hc.Stderr, "%s: %v\n", args[0], err)
 		if errors.Is(err, os.ErrNotExist) {
 			return interp.ExitStatus(127)
@@ -2561,16 +2671,18 @@ func wrapCapabilityHookForDenials(h CapabilityHook) CapabilityHook {
 }
 
 func (r *recordingCapabilityHook) CheckAccess(ctx context.Context, req AccessRequest) error {
+	before := contextDenialCount(ctx)
 	err := r.inner.CheckAccess(ctx, req)
-	if err != nil && errors.Is(err, os.ErrPermission) {
+	if err != nil && !req.Speculative && errors.Is(err, os.ErrPermission) && contextDenialCount(ctx) == before {
 		recordContextDenial(ctx, req)
 	}
 	return err
 }
 
 func (r *recordingCapabilityHook) DialContext(ctx context.Context, cmdName, network, address string) (net.Conn, error) {
+	before := contextDenialCount(ctx)
 	conn, err := r.inner.DialContext(ctx, cmdName, network, address)
-	if err != nil && errors.Is(err, os.ErrPermission) {
+	if err != nil && errors.Is(err, os.ErrPermission) && contextDenialCount(ctx) == before {
 		host, portStr, _ := net.SplitHostPort(address)
 		port, _ := strconv.Atoi(portStr)
 		recordContextDenial(ctx, AccessRequest{
@@ -2585,8 +2697,9 @@ func (r *recordingCapabilityHook) DialContext(ctx context.Context, cmdName, netw
 }
 
 func (r *recordingCapabilityHook) Listen(ctx context.Context, cmdName, network, address string) (net.Listener, error) {
+	before := contextDenialCount(ctx)
 	ln, err := r.inner.Listen(ctx, cmdName, network, address)
-	if err != nil && errors.Is(err, os.ErrPermission) {
+	if err != nil && errors.Is(err, os.ErrPermission) && contextDenialCount(ctx) == before {
 		host, portStr, _ := net.SplitHostPort(address)
 		port, _ := strconv.Atoi(portStr)
 		recordContextDenial(ctx, AccessRequest{
@@ -2601,8 +2714,9 @@ func (r *recordingCapabilityHook) Listen(ctx context.Context, cmdName, network, 
 }
 
 func (r *recordingCapabilityHook) ListenPacket(ctx context.Context, cmdName, network, address string) (net.PacketConn, error) {
+	before := contextDenialCount(ctx)
 	pc, err := r.inner.ListenPacket(ctx, cmdName, network, address)
-	if err != nil && errors.Is(err, os.ErrPermission) {
+	if err != nil && errors.Is(err, os.ErrPermission) && contextDenialCount(ctx) == before {
 		host, portStr, _ := net.SplitHostPort(address)
 		port, _ := strconv.Atoi(portStr)
 		recordContextDenial(ctx, AccessRequest{

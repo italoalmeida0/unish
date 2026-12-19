@@ -71,6 +71,13 @@ type AccessRequest struct {
 	WorkDir    string
 	PID        int
 	Signal     string
+	// Speculative is true for internal, best-effort metadata probes whose denial
+	// is handled silently by the caller (for example, `ls -la` inspecting `..`
+	// above a jail root, `rg` walking parent directories for `.gitignore`, or
+	// PATH scanning for bare commands). Interactive approvers should treat
+	// Speculative requests as non-interactive (return DecisionDeny without
+	// prompting) and callers may omit them from user-facing denial logs.
+	Speculative bool `json:"speculative,omitempty"`
 }
 
 // AccessDenialError is returned when a CapabilityHook denies an operation.
@@ -115,11 +122,15 @@ type CapabilityHook interface {
 }
 
 type capabilityHookKey struct{}
+type speculativeProbeKey struct{}
+type execLookupProbeKey struct{}
+type contextTempDirKey struct{}
 
 // hasActiveCapabilityHooks stays false until WithCapabilityHook is called with
 // a non-nil hook, guaranteeing a single atomic load (zero context-chain walk)
 // on every operation in normal CLI mode.
 var hasActiveCapabilityHooks atomic.Bool
+var hasContextTempDirs atomic.Bool
 
 // WithCapabilityHook attaches h to ctx (pass nil to clear an inherited hook).
 func WithCapabilityHook(ctx context.Context, h CapabilityHook) context.Context {
@@ -142,12 +153,64 @@ func CapabilityHookFromContext(ctx context.Context) CapabilityHook {
 	return h
 }
 
+func withSpeculativeProbe(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, speculativeProbeKey{}, true)
+}
+
+func isSpeculativeProbe(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(speculativeProbeKey{}).(bool)
+	return v
+}
+
+func withSpeculativeExecLookup(ctx context.Context) context.Context {
+	ctx = withSpeculativeProbe(ctx)
+	return context.WithValue(ctx, execLookupProbeKey{}, true)
+}
+
+func isExecLookupProbe(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(execLookupProbeKey{}).(bool)
+	return v
+}
+
+func withContextTempDir(ctx context.Context, dir string) context.Context {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasContextTempDirs.Store(true)
+	return context.WithValue(ctx, contextTempDirKey{}, dir)
+}
+
+func contextTempDir(ctx context.Context) string {
+	if !hasContextTempDirs.Load() || ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(contextTempDirKey{}).(string)
+	return v
+}
+
 func isNullDevPath(p string) bool {
 	if p == "/dev/null" {
 		return true
 	}
 	if runtime.GOOS == "windows" {
-		return strings.EqualFold(p, "nul") || strings.EqualFold(p, `\\.\nul`)
+		return strings.EqualFold(p, "nul") ||
+			strings.EqualFold(p, `\\.\nul`) ||
+			strings.EqualFold(p, `\\?\nul`) ||
+			strings.EqualFold(p, `//./nul`) ||
+			strings.EqualFold(p, `//?/nul`)
 	}
 	return false
 }
@@ -157,6 +220,7 @@ func isRawAbsOrMSYS(p string) bool {
 		return false
 	}
 	if runtime.GOOS == "windows" {
+		p = normalizeWinVerbatim(p)
 		if p[0] == '/' || p[0] == '\\' {
 			if _, ok := msysPath(p); ok {
 				return true
@@ -170,11 +234,27 @@ func normalizeWinVerbatim(p string) string {
 	if runtime.GOOS != "windows" {
 		return p
 	}
-	if strings.HasPrefix(p, `\\?\UNC\`) {
-		return `\\` + p[len(`\\?\UNC\`):]
+	return normalizeWinVerbatimPath(p)
+}
+
+// normalizeWinVerbatimPath strips Win32 extended-length (`\\?\`, `//?/`) and
+// Win32 device (`\\.\`, `//./`) prefixes for drive and UNC paths, matching
+// ASCII prefix letters case-insensitively.
+func normalizeWinVerbatimPath(p string) string {
+	if len(p) < 4 {
+		return p
 	}
-	if len(p) >= 6 && strings.HasPrefix(p, `\\?\`) && isASCIILetter(p[4]) && p[5] == ':' {
-		return p[4:]
+	isWinPrefix := (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') ||
+		(p[0] == '/' && p[1] == '/' && (p[2] == '?' || p[2] == '.') && p[3] == '/')
+	if !isWinPrefix {
+		return p
+	}
+	rest := p[4:]
+	if len(rest) >= 4 && strings.EqualFold(rest[:3], "unc") && (rest[3] == '\\' || rest[3] == '/') {
+		return `\\` + strings.ReplaceAll(rest[4:], "/", `\`)
+	}
+	if len(rest) >= 2 && isASCIILetter(rest[0]) && rest[1] == ':' {
+		return rest
 	}
 	return p
 }
@@ -184,6 +264,42 @@ func sameCleanPath(a, b string) bool {
 		return strings.EqualFold(a, b)
 	}
 	return a == b
+}
+
+func isWindowsScratchMount(s string) (prefix string, tail string, ok bool) {
+	lower := strings.ToLower(s)
+	for _, mp := range []string{"/var/tmp", "/tmp", "/temp", "/scratch"} {
+		if lower == mp {
+			return mp, "", true
+		}
+		if strings.HasPrefix(lower, mp+"/") {
+			return mp, strings.TrimLeft(s[len(mp)+1:], "/"), true
+		}
+	}
+	return "", "", false
+}
+
+// resolveHostPathCtx is like resolveHostPath, and on Windows additionally
+// honors a context-scoped TMPDIR when resolving virtual scratch paths
+// (/tmp, /var/tmp, /temp, /scratch) so isolated/jailed sessions can redirect
+// /tmp inside their workspace or session scratch directory.
+func resolveHostPathCtx(ctx context.Context, dir, p string) string {
+	if runtime.GOOS == "windows" && p != "" && (p[0] == '/' || p[0] == '\\') {
+		if td := contextTempDir(ctx); td != "" {
+			s := strings.ReplaceAll(p, `\`, "/")
+			if _, tail, ok := isWindowsScratchMount(s); ok {
+				tdSlash := strings.ReplaceAll(td, `\`, "/")
+				if _, _, isLoop := isWindowsScratchMount(tdSlash); !isLoop {
+					base := resolveHostPath(dir, td)
+					if tail == "" {
+						return base
+					}
+					return filepath.Join(base, filepath.FromSlash(tail))
+				}
+			}
+		}
+	}
+	return resolveHostPath(dir, p)
 }
 
 // resolveHostPath translates MSYS/null-device paths and joins relative paths
@@ -199,10 +315,11 @@ func resolveHostPath(dir, p string) string {
 		return "/dev/null"
 	}
 	if runtime.GOOS == "windows" {
-		if strings.EqualFold(p, "nul") || strings.EqualFold(p, `\\.\nul`) {
+		if isNullDevPath(p) {
 			return "NUL"
 		}
-		if p[0] == '/' || p[0] == '\\' {
+		p = normalizeWinVerbatim(p)
+		if p != "" && (p[0] == '/' || p[0] == '\\') {
 			if w, ok := msysPath(p); ok {
 				return w
 			}
@@ -225,9 +342,10 @@ func canonicalizeForCheck(absPath string) (realPath string, lexicalPath string) 
 	if absPath == "" {
 		return "", ""
 	}
-	if runtime.GOOS == "windows" && (strings.EqualFold(absPath, "nul") || strings.EqualFold(absPath, `\\.\nul`)) {
+	if runtime.GOOS == "windows" && isNullDevPath(absPath) {
 		return "NUL", "NUL"
 	}
+	absPath = normalizeWinVerbatim(absPath)
 	if !filepath.IsAbs(absPath) {
 		if abs, err := filepath.Abs(absPath); err == nil {
 			absPath = abs
@@ -304,9 +422,10 @@ func canonicalizeParentForCheck(absPath string) (realPath string, lexicalPath st
 	if absPath == "" {
 		return "", ""
 	}
-	if runtime.GOOS == "windows" && (strings.EqualFold(absPath, "nul") || strings.EqualFold(absPath, `\\.\nul`)) {
+	if runtime.GOOS == "windows" && isNullDevPath(absPath) {
 		return "NUL", "NUL"
 	}
+	absPath = normalizeWinVerbatim(absPath)
 	if !filepath.IsAbs(absPath) {
 		if abs, err := filepath.Abs(absPath); err == nil {
 			absPath = abs
@@ -353,28 +472,36 @@ func canonicalLexicalInDir(dir, rawPath, lexicalPath string) string {
 func checkFS(ctx context.Context, dir, cmdName, rawPath string, op AccessOp) (string, error) {
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
-		return resolveHostPath(dir, rawPath), nil
+		return resolveHostPathCtx(ctx, dir, rawPath), nil
 	}
 	if (op == OpRead || op == OpStat) && isNullDevPath(rawPath) {
-		return resolveHostPath(dir, rawPath), nil
+		return resolveHostPathCtx(ctx, dir, rawPath), nil
 	}
-	hostPath := resolveHostPath(dir, rawPath)
+	hostPath := resolveHostPathCtx(ctx, dir, rawPath)
 	realPath, lexicalPath := canonicalizeForCheck(hostPath)
+	checkLex := canonicalLexicalInDir(dir, rawPath, lexicalPath)
+	if !sameCleanPath(checkLex, realPath) {
+		ctx = withApprovalMemo(ctx)
+	}
+	spec := isSpeculativeProbe(ctx)
 	if err := hook.CheckAccess(ctx, AccessRequest{
-		Op:      op,
-		Command: cmdName,
-		Path:    realPath,
-		RawPath: rawPath,
+		Op:          op,
+		Command:     cmdName,
+		Path:        realPath,
+		RawPath:     rawPath,
+		WorkDir:     dir,
+		Speculative: spec,
 	}); err != nil {
 		return "", err
 	}
-	checkLex := canonicalLexicalInDir(dir, rawPath, lexicalPath)
 	if !sameCleanPath(checkLex, realPath) {
 		if err := hook.CheckAccess(ctx, AccessRequest{
-			Op:      op,
-			Command: cmdName,
-			Path:    checkLex,
-			RawPath: rawPath,
+			Op:          op,
+			Command:     cmdName,
+			Path:        checkLex,
+			RawPath:     rawPath,
+			WorkDir:     dir,
+			Speculative: spec,
 		}); err != nil {
 			return "", err
 		}
@@ -387,28 +514,36 @@ func checkFS(ctx context.Context, dir, cmdName, rawPath string, op AccessOp) (st
 func checkFSNoFollowLeaf(ctx context.Context, dir, cmdName, rawPath string, op AccessOp) (string, error) {
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
-		return resolveHostPath(dir, rawPath), nil
+		return resolveHostPathCtx(ctx, dir, rawPath), nil
 	}
 	if op == OpStat && isNullDevPath(rawPath) {
-		return resolveHostPath(dir, rawPath), nil
+		return resolveHostPathCtx(ctx, dir, rawPath), nil
 	}
-	hostPath := resolveHostPath(dir, rawPath)
+	hostPath := resolveHostPathCtx(ctx, dir, rawPath)
 	noFollowReal, lexicalPath := canonicalizeParentForCheck(hostPath)
+	checkLex := canonicalLexicalInDir(dir, rawPath, lexicalPath)
+	if !sameCleanPath(checkLex, noFollowReal) {
+		ctx = withApprovalMemo(ctx)
+	}
+	spec := isSpeculativeProbe(ctx)
 	if err := hook.CheckAccess(ctx, AccessRequest{
-		Op:      op,
-		Command: cmdName,
-		Path:    noFollowReal,
-		RawPath: rawPath,
+		Op:          op,
+		Command:     cmdName,
+		Path:        noFollowReal,
+		RawPath:     rawPath,
+		WorkDir:     dir,
+		Speculative: spec,
 	}); err != nil {
 		return "", err
 	}
-	checkLex := canonicalLexicalInDir(dir, rawPath, lexicalPath)
 	if !sameCleanPath(checkLex, noFollowReal) {
 		if err := hook.CheckAccess(ctx, AccessRequest{
-			Op:      op,
-			Command: cmdName,
-			Path:    checkLex,
-			RawPath: rawPath,
+			Op:          op,
+			Command:     cmdName,
+			Path:        checkLex,
+			RawPath:     rawPath,
+			WorkDir:     dir,
+			Speculative: spec,
 		}); err != nil {
 			return "", err
 		}
@@ -587,24 +722,28 @@ func fsChtimes(ctx context.Context, dir, cmdName, rawPath string, atime, mtime t
 func fsSymlink(ctx context.Context, dir, cmdName, oldname, newname string) error {
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
-		return os.Symlink(oldname, resolveHostPath(dir, newname))
+		return os.Symlink(oldname, resolveHostPathCtx(ctx, dir, newname))
 	}
 	newPath, err := checkFSNoFollowLeaf(ctx, dir, cmdName, newname, OpWrite)
 	if err != nil {
 		return err
 	}
-	targetResolved := resolveHostPath(filepath.Dir(newPath), oldname)
+	targetResolved := resolveHostPathCtx(ctx, filepath.Dir(newPath), oldname)
 	targetReal, targetLex := canonicalizeForCheck(targetResolved)
+	checkLex := canonicalLexicalInDir(filepath.Dir(newPath), oldname, targetLex)
+	if !sameCleanPath(checkLex, targetReal) {
+		ctx = withApprovalMemo(ctx)
+	}
 	if err := hook.CheckAccess(ctx, AccessRequest{
 		Op:         OpLink,
 		Command:    cmdName,
 		Path:       targetReal,
 		RawPath:    oldname,
 		TargetPath: newPath,
+		WorkDir:    dir,
 	}); err != nil {
 		return err
 	}
-	checkLex := canonicalLexicalInDir(filepath.Dir(newPath), oldname, targetLex)
 	if !sameCleanPath(checkLex, targetReal) {
 		if err := hook.CheckAccess(ctx, AccessRequest{
 			Op:         OpLink,
@@ -612,6 +751,7 @@ func fsSymlink(ctx context.Context, dir, cmdName, oldname, newname string) error
 			Path:       checkLex,
 			RawPath:    oldname,
 			TargetPath: newPath,
+			WorkDir:    dir,
 		}); err != nil {
 			return err
 		}
@@ -622,13 +762,17 @@ func fsSymlink(ctx context.Context, dir, cmdName, oldname, newname string) error
 func fsLink(ctx context.Context, dir, cmdName, oldname, newname string) error {
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
-		return os.Link(resolveHostPath(dir, oldname), resolveHostPath(dir, newname))
+		return os.Link(resolveHostPathCtx(ctx, dir, oldname), resolveHostPathCtx(ctx, dir, newname))
 	}
-	oldHost := resolveHostPath(dir, oldname)
+	oldHost := resolveHostPathCtx(ctx, dir, oldname)
 	oldReal, oldLex := canonicalizeForCheck(oldHost)
 	newPath, err := checkFSNoFollowLeaf(ctx, dir, cmdName, newname, OpWrite)
 	if err != nil {
 		return err
+	}
+	checkLex := canonicalLexicalInDir(dir, oldname, oldLex)
+	if !sameCleanPath(checkLex, oldReal) {
+		ctx = withApprovalMemo(ctx)
 	}
 	if err := hook.CheckAccess(ctx, AccessRequest{
 		Op:         OpLink,
@@ -636,10 +780,10 @@ func fsLink(ctx context.Context, dir, cmdName, oldname, newname string) error {
 		Path:       oldReal,
 		RawPath:    oldname,
 		TargetPath: newPath,
+		WorkDir:    dir,
 	}); err != nil {
 		return err
 	}
-	checkLex := canonicalLexicalInDir(dir, oldname, oldLex)
 	if !sameCleanPath(checkLex, oldReal) {
 		if err := hook.CheckAccess(ctx, AccessRequest{
 			Op:         OpLink,
@@ -647,6 +791,7 @@ func fsLink(ctx context.Context, dir, cmdName, oldname, newname string) error {
 			Path:       checkLex,
 			RawPath:    oldname,
 			TargetPath: newPath,
+			WorkDir:    dir,
 		}); err != nil {
 			return err
 		}
@@ -658,13 +803,19 @@ func fsCreateTemp(ctx context.Context, dir, cmdName, tempDir, pattern string) (*
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
 		if tempDir != "" {
-			tempDir = resolveHostPath(dir, tempDir)
+			tempDir = resolveHostPathCtx(ctx, dir, tempDir)
+		} else if td := contextTempDir(ctx); td != "" {
+			tempDir = resolveHostPathCtx(ctx, dir, td)
 		}
 		return os.CreateTemp(tempDir, pattern)
 	}
 	rawDir := tempDir
 	if rawDir == "" {
-		rawDir = os.TempDir()
+		if td := contextTempDir(ctx); td != "" {
+			rawDir = td
+		} else {
+			rawDir = os.TempDir()
+		}
 	}
 	checkedDir, err := checkFS(ctx, dir, cmdName, rawDir, OpWrite)
 	if err != nil {
@@ -677,13 +828,19 @@ func fsMkdirTemp(ctx context.Context, dir, cmdName, tempDir, pattern string) (st
 	hook := CapabilityHookFromContext(ctx)
 	if hook == nil {
 		if tempDir != "" {
-			tempDir = resolveHostPath(dir, tempDir)
+			tempDir = resolveHostPathCtx(ctx, dir, tempDir)
+		} else if td := contextTempDir(ctx); td != "" {
+			tempDir = resolveHostPathCtx(ctx, dir, td)
 		}
 		return os.MkdirTemp(tempDir, pattern)
 	}
 	rawDir := tempDir
 	if rawDir == "" {
-		rawDir = os.TempDir()
+		if td := contextTempDir(ctx); td != "" {
+			rawDir = td
+		} else {
+			rawDir = os.TempDir()
+		}
 	}
 	checkedDir, err := checkFS(ctx, dir, cmdName, rawDir, OpWrite)
 	if err != nil {
@@ -732,13 +889,17 @@ func checkExec(ctx context.Context, cmdName, binaryPath string, argv []string, w
 	if hook == nil {
 		return binaryPath, nil
 	}
-	resolvedBin := resolveHostPath(workDir, binaryPath)
+	resolvedBin := resolveHostPathCtx(ctx, workDir, binaryPath)
 	realBin, lexBin := canonicalizeForCheck(resolvedBin)
 	var realWorkDir string
 	if workDir != "" {
-		realWorkDir, _ = canonicalizeForCheck(resolveHostPath("", workDir))
+		realWorkDir, _ = canonicalizeForCheck(resolveHostPathCtx(ctx, "", workDir))
 	}
 	argvCopy := append([]string(nil), argv...)
+	checkLex := canonicalLexicalInDir(workDir, binaryPath, lexBin)
+	if !sameCleanPath(checkLex, realBin) {
+		ctx = withApprovalMemo(ctx)
+	}
 	if err := hook.CheckAccess(ctx, AccessRequest{
 		Op:      OpExec,
 		Command: cmdName,
@@ -750,7 +911,6 @@ func checkExec(ctx context.Context, cmdName, binaryPath string, argv []string, w
 	}); err != nil {
 		return "", err
 	}
-	checkLex := canonicalLexicalInDir(workDir, binaryPath, lexBin)
 	if !sameCleanPath(checkLex, realBin) {
 		if err := hook.CheckAccess(ctx, AccessRequest{
 			Op:      OpExec,

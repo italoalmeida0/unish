@@ -1022,25 +1022,28 @@ func loadAncestorIgnoreRules(ctx context.Context, startDir string) []rgIgnoreRul
 		return nil
 	}
 	// Walk upward to repo root (.git), collecting ancestor directories.
+	// Use speculative probes so crossing above a jail root stops cleanly
+	// without triggering interactive Approver prompts or recording denials.
+	probeCtx := withSpeculativeProbe(ctx)
 	var chain []string
 	cur := abs
 	for {
-		if _, cerr := checkFS(ctx, "", "rg", cur, OpList); cerr != nil {
+		if _, cerr := checkFS(probeCtx, "", "rg", cur, OpList); cerr != nil {
 			break
 		}
 		parent := filepath.Dir(cur)
-		if _, gerr := fsLstat(ctx, "", "rg", filepath.Join(cur, ".git")); gerr == nil {
+		if _, gerr := fsLstat(probeCtx, "", "rg", filepath.Join(cur, ".git")); gerr == nil {
 			// Include repo-level .git/info/exclude if it is a directory.
 			var all []rgIgnoreRule
-			if exData, eerr := fsReadFile(ctx, "", "rg", filepath.Join(cur, ".git", "info", "exclude")); eerr == nil {
+			if exData, eerr := fsReadFile(probeCtx, "", "rg", filepath.Join(cur, ".git", "info", "exclude")); eerr == nil {
 				all = append(all, parseGitignoreBytes(cur, exData)...)
 			}
 			// Add rules from repo root down to parent of startDir (startDir itself is loaded on entry).
 			if cur != abs {
-				all = append(all, loadDirIgnoreRules(ctx, "", cur, cur)...)
+				all = append(all, loadDirIgnoreRules(probeCtx, "", cur, cur)...)
 			}
 			for i := len(chain) - 1; i >= 0; i-- {
-				all = append(all, loadDirIgnoreRules(ctx, "", chain[i], chain[i])...)
+				all = append(all, loadDirIgnoreRules(probeCtx, "", chain[i], chain[i])...)
 			}
 			return all
 		}

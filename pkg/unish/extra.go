@@ -212,14 +212,10 @@ func invokeExtra(ctx context.Context, hc interp.HandlerContext, cmd *extraCmd, a
 			defer cleanup()
 		}
 	}
+	ctx = withEnvTempDir(ctx, hc)
 	if args[0] == "ls" {
-		lsColorMu.Lock()
-		lsColorMode = "never"
-		filtered := filterLsArgs(args)
-		err := cmd.main(ctx, hc, splitAttached(args[0], filtered))
-		lsColorMode = "never"
-		lsColorMu.Unlock()
-		return err
+		filtered, colorMode := filterLsArgs(args)
+		return cmd.main(withLsColorMode(ctx, colorMode), hc, splitAttached(args[0], filtered))
 	}
 	return cmd.main(ctx, hc, splitAttached(args[0], args))
 }
@@ -605,11 +601,6 @@ func shellExecEnv(hc interp.HandlerContext) []string {
 	return list
 }
 
-var (
-	lsColorMu   sync.Mutex
-	lsColorMode = "never" // --color[=WHEN]: never/always/auto
-)
-
 func toolOptForCmd(cmd string) *toolOptParser {
 	switch cmd {
 	case "rg":
@@ -756,15 +747,17 @@ func hasVersionFlag(args []string) bool {
 	return false
 }
 
-func filterLsArgs(args []string) []string {
-	out := args[:1:1]
+func filterLsArgs(args []string) ([]string, string) {
+	colorMode := "never"
+	out := make([]string, 0, len(args))
+	out = append(out, args[0])
 	for _, a := range args[1:] {
 		if a == "--color" {
-			lsColorMode = "always" // GNU: WHEN omitted means always
+			colorMode = "always" // GNU: WHEN omitted means always
 			continue
 		}
 		if strings.HasPrefix(a, "--color=") {
-			lsColorMode = strings.TrimPrefix(a, "--color=")
+			colorMode = strings.TrimPrefix(a, "--color=")
 			continue
 		}
 		if a == "--hyperlink" || strings.HasPrefix(a, "--hyperlink=") ||
@@ -774,7 +767,7 @@ func filterLsArgs(args []string) []string {
 		}
 		out = append(out, a)
 	}
-	return out
+	return out, colorMode
 }
 
 func isOverriddenCall(name string) bool {
@@ -1216,16 +1209,17 @@ func msysPathInline(p string) (string, bool) {
 	}
 	// Normalize \ to / for analysis.
 	s := strings.ReplaceAll(p, "\\", "/")
-	if !strings.HasPrefix(s, "/") {
+	// Leave UNC shares (\\server\share, //server/share) and Win32 device /
+	// extended-length paths (\\?\..., \\.\..., //?/..., //./...) untouched.
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") {
 		return "", false
 	}
 	// /cygdrive/c/rest -> C:\rest
 	if strings.HasPrefix(strings.ToLower(s), "/cygdrive/") {
 		rest := s[len("/cygdrive/"):]
-		if len(rest) >= 1 && isASCIILetter(rest[0]) {
+		if len(rest) >= 1 && isASCIILetter(rest[0]) && (len(rest) == 1 || rest[1] == '/') {
 			drive := strings.ToUpper(string(rest[0]))
-			tail := rest[1:]
-			tail = strings.TrimPrefix(tail, "/")
+			tail := strings.TrimLeft(rest[1:], "/")
 			if tail == "" {
 				return drive + `:\`, true
 			}
@@ -1238,7 +1232,7 @@ func msysPathInline(p string) (string, bool) {
 		drive := strings.ToUpper(string(s[1]))
 		tail := ""
 		if len(s) > 2 {
-			tail = s[3:]
+			tail = strings.TrimLeft(s[3:], "/")
 		}
 		if tail == "" {
 			return drive + `:\`, true
@@ -1398,13 +1392,19 @@ func pinAX(m map[string]string) {
 		}
 		if _, dup := m["/var/log"]; !dup {
 			ld := filepath.Join(tmp, "unish-log")
-			// Create once so `cmd >> /var/log/x` never fails on a
-			// fresh machine; ignore errors (fallback: open fails
-			// loudly like bash would).
-			_ = os.MkdirAll(ld, 0o755)
 			m["/var/log"] = ld
 		}
 	}
+}
+
+func withEnvTempDir(ctx context.Context, hc interp.HandlerContext) context.Context {
+	if hc.Env == nil {
+		return ctx
+	}
+	if v := hc.Env.Get("TMPDIR"); v.IsSet() && strings.TrimSpace(v.Str) != "" {
+		return withContextTempDir(ctx, v.Str)
+	}
+	return ctx
 }
 
 func shellGetenv(hc interp.HandlerContext, key string) string {
@@ -1428,7 +1428,8 @@ func shellOpenHandlerFn(ctx context.Context, path string, flag int, perm os.File
 		return sharedDevNull, nil
 	}
 	mc := interp.HandlerCtx(ctx)
-	if rwc, ok, err := tryOpenActiveProcSubst(ctx, resolveHostPath(mc.Dir, path), flag); ok {
+	ctx = withEnvTempDir(ctx, mc)
+	if rwc, ok, err := tryOpenActiveProcSubst(ctx, resolveHostPathCtx(ctx, mc.Dir, path), flag); ok {
 		if err != nil {
 			if _, ok2 := err.(*os.PathError); !ok2 {
 				return nil, &os.PathError{Op: "open", Path: path, Err: err}
@@ -1454,8 +1455,9 @@ func shellOpenHandler() interp.OpenHandlerFunc {
 func shellReadDirHandler() interp.ReadDirHandlerFunc2 {
 	return func(ctx context.Context, path string) ([]os.DirEntry, error) {
 		mc := interp.HandlerCtx(ctx)
+		ctx = withEnvTempDir(ctx, mc)
 		if CapabilityHookFromContext(ctx) == nil {
-			return os.ReadDir(resolveHostPath(mc.Dir, path))
+			return os.ReadDir(resolveHostPathCtx(ctx, mc.Dir, path))
 		}
 		return fsReadDir(ctx, mc.Dir, "glob", path)
 	}
@@ -1464,8 +1466,9 @@ func shellReadDirHandler() interp.ReadDirHandlerFunc2 {
 func shellStatHandler() interp.StatHandlerFunc {
 	return func(ctx context.Context, path string, followSymlinks bool) (os.FileInfo, error) {
 		mc := interp.HandlerCtx(ctx)
+		ctx = withEnvTempDir(ctx, mc)
 		if CapabilityHookFromContext(ctx) == nil {
-			resolved := resolveHostPath(mc.Dir, path)
+			resolved := resolveHostPathCtx(ctx, mc.Dir, path)
 			if !followSymlinks {
 				return os.Lstat(resolved)
 			}
@@ -1482,8 +1485,9 @@ func shellAccessHandler() interp.AccessHandlerFunc {
 	def := interp.DefaultAccessHandler()
 	return func(ctx context.Context, path string, mode interp.AccessMode) error {
 		mc := interp.HandlerCtx(ctx)
+		ctx = withEnvTempDir(ctx, mc)
 		if CapabilityHookFromContext(ctx) == nil {
-			return def(ctx, resolveHostPath(mc.Dir, path), mode)
+			return def(ctx, resolveHostPathCtx(ctx, mc.Dir, path), mode)
 		}
 		if mode&interp.AccessRead != 0 {
 			if _, err := checkFS(ctx, mc.Dir, "access", path, OpRead); err != nil {
@@ -2138,7 +2142,11 @@ func cmdCat(ctx context.Context, hc interp.HandlerContext, args []string) error 
 				out = strings.ReplaceAll(out, "\t", "^I")
 			}
 			if *showEnds && sc.EndedWithNewline() {
-				out += "$"
+				if !*showNonprint && strings.HasSuffix(out, "\r") {
+					out = out[:len(out)-1] + "^M$"
+				} else {
+					out += "$"
+				}
 			}
 			nl := "\n"
 			if !sc.EndedWithNewline() {
@@ -2635,6 +2643,16 @@ func testUnary(ctx context.Context, hc interp.HandlerContext, op, arg string) (b
 	case "-w":
 		if tf.synth {
 			return true, nil
+		}
+		if tf.mode.IsDir() {
+			p, err := checkFS(ctx, hc.Dir, "test", arg, OpWrite)
+			if err != nil {
+				return false, nil
+			}
+			if runtime.GOOS == "windows" {
+				return tf.mode.Perm()&0o200 != 0, nil
+			}
+			return interp.DefaultAccessHandler()(ctx, p, interp.AccessWrite) == nil, nil
 		}
 		f, err := fsOpenFile(ctx, hc.Dir, "test", arg, os.O_WRONLY, 0)
 		if err == nil {
@@ -3674,7 +3692,7 @@ func cmdNproc(_ context.Context, hc interp.HandlerContext, _ []string) error {
 	return nil
 }
 
-func cmdHostname(_ context.Context, hc interp.HandlerContext, args []string) error {
+func cmdHostname(ctx context.Context, hc interp.HandlerContext, args []string) error {
 	h, err := os.Hostname()
 	if err != nil {
 		return err
@@ -3682,6 +3700,12 @@ func cmdHostname(_ context.Context, hc interp.HandlerContext, args []string) err
 	for _, a := range args[1:] {
 		// GNU `hostname -f/--fqdn/--long`: canonical FQDN when known.
 		if a == "-f" || a == "--fqdn" || a == "--long" {
+			// Inside a sandboxed/jailed context, avoid unrestricted OS DNS
+			// lookups that would bypass NetPolicy and leak host DNS queries.
+			if CapabilityHookFromContext(ctx) != nil {
+				fmt.Fprintln(hc.Stdout, h)
+				return nil
+			}
 			if fqdn, err := hostnameFQDN(h); err == nil && fqdn != "" {
 				fmt.Fprintln(hc.Stdout, fqdn)
 				return nil
@@ -3820,6 +3844,39 @@ var probeLog = func(format string, a ...any) {
 	os.Stderr.WriteString("PROBE: " + fmt.Sprintf(format, a...) + "\n")
 }
 
+type standaloneCLIKey struct{}
+type selfExecPrefixKey struct{}
+
+func withStandaloneCLI(ctx context.Context, prefixArgs []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, standaloneCLIKey{}, true)
+	if len(prefixArgs) > 0 {
+		ctx = context.WithValue(ctx, selfExecPrefixKey{}, append([]string(nil), prefixArgs...))
+	}
+	return ctx
+}
+
+func isStandaloneCLI(ctx context.Context) bool {
+	if standaloneCLIMode.Load() {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(standaloneCLIKey{}).(bool)
+	return v
+}
+
+func selfExecPrefixFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(selfExecPrefixKey{}).([]string)
+	return v
+}
+
 // standaloneCLIMode is true only while RunCLI is executing the standalone unish
 // binary. When unish is embedded as a Go library inside a host binary, this
 // stays false so background builtins run in-process instead of re-execing
@@ -3832,7 +3889,7 @@ var standaloneCLIMode atomic.Bool
 // $! a real pid and makes kill/wait/jobs work. Foreground calls keep the
 // in-process fast path.
 func runSelfTracked(ctx context.Context, args []string) (error, bool) {
-	if !standaloneCLIMode.Load() || CapabilityHookFromContext(ctx) != nil {
+	if !isStandaloneCLI(ctx) || CapabilityHookFromContext(ctx) != nil {
 		return nil, false
 	}
 	hc := interp.HandlerCtx(ctx)
@@ -3841,7 +3898,11 @@ func runSelfTracked(ctx context.Context, args []string) (error, bool) {
 		return nil, false
 	}
 	cmdline := shellQuoteArgs(args)
-	cmd := exec.CommandContext(ctx, self, "-c", cmdline)
+	prefix := selfExecPrefixFromContext(ctx)
+	cmdArgs := make([]string, 0, len(prefix)+2)
+	cmdArgs = append(cmdArgs, prefix...)
+	cmdArgs = append(cmdArgs, "-c", cmdline)
+	cmd := exec.CommandContext(ctx, self, cmdArgs...)
 	cmd.Dir = hc.Dir
 	cmd.Stdin = hc.Stdin
 	cmd.Stdout = hc.Stdout

@@ -1500,12 +1500,26 @@ func runSubcommandNamed(ctx context.Context, hc interp.HandlerContext, callerCmd
 	c.Stdout = hc.Stdout
 	c.Stderr = hc.Stderr
 	c.Env = shellExecEnv(hc)
-	if err := c.Run(); err != nil {
+	afterStart, afterWait := interp.PrepareExecStdio(c)
+	if err := c.Start(); err != nil {
+		afterWait()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	afterStart()
+	err := c.Wait()
+	afterWait()
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
+			if code := signalExitCode(ee); code >= 0 {
+				return exitError{code}
+			}
 			return exitError{ee.ExitCode()}
 		}
 		return err
@@ -1827,15 +1841,37 @@ func isSameOrSubdir(ctx context.Context, dir, cmdName, srcDirRaw, targetRaw stri
 	if err != nil {
 		return false
 	}
-	absTarget := absFromDir(dir, targetRaw)
-	if absTarget == "" {
+	srcReal, _ := canonicalizeForCheck(resolveHostPathCtx(ctx, dir, srcDirRaw))
+	dstReal, _ := canonicalizeForCheck(resolveHostPathCtx(ctx, dir, targetRaw))
+	normSrc := normalizeMatchPath(srcReal)
+	normDst := normalizeMatchPath(dstReal)
+	if normSrc != "" && normDst != "" && isWithinNormalizedRoot(normDst, normSrc) {
+		return true
+	}
+
+	// Fallback for bind mounts / hardlinked paths where lexical containment
+	// differs: walk upward from target toward the deepest existing prefix, but
+	// stop before crossing above a strict ancestor of srcReal (so cp -r / mv
+	// inside a workspace never stats parent directories outside the jail).
+	probeCtx := withSpeculativeProbe(ctx)
+	cur := dstReal
+	if cur == "" {
+		cur = absFromDir(dir, targetRaw)
+	}
+	if cur == "" {
 		return false
 	}
-	// Find the deepest existing prefix of absTarget.
-	cur := absTarget
 	for {
-		if _, err := fsStat(ctx, "", cmdName, cur); err == nil {
-			break
+		normCur := normalizeMatchPath(cur)
+		if normSrc != "" && normCur != "" && normCur != normSrc && isWithinNormalizedRoot(normSrc, normCur) {
+			return false
+		}
+		if fi, serr := fsStat(probeCtx, "", cmdName, cur); serr == nil {
+			if os.SameFile(srcFi, fi) {
+				return true
+			}
+		} else if errors.Is(serr, os.ErrPermission) {
+			return false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -1843,24 +1879,6 @@ func isSameOrSubdir(ctx context.Context, dir, cmdName, srcDirRaw, targetRaw stri
 		}
 		cur = parent
 	}
-	if resolved, _ := canonicalizeForCheck(cur); resolved != "" {
-		cur = resolved
-	}
-	for {
-		fi, err := fsStat(ctx, "", cmdName, cur)
-		if err == nil && os.SameFile(srcFi, fi) {
-			return true
-		}
-		if errors.Is(err, os.ErrPermission) {
-			break
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return false
 }
 
 // isCaseOnlyRename reports whether src and dst refer to a single directory entry

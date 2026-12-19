@@ -94,8 +94,14 @@ func cmdTimeout(ctx context.Context, hc interp.HandlerContext, args []string) er
 			select {
 			case err := <-res:
 				gate.close()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return timeoutResult(err, true, *preserve, sig)
 			case <-time.After(gracePeriod(*killAfter)):
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return exitError{124}
 			}
 		}
@@ -116,14 +122,23 @@ func cmdTimeout(ctx context.Context, hc interp.HandlerContext, args []string) er
 	grace := gracePeriod(*killAfter)
 	select {
 	case err := <-res:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return timeoutResult(err, true, *preserve, sig)
 	case <-time.After(grace):
 	}
 	_ = tp.signal("KILL")
 	select {
 	case err := <-res:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return timeoutResult(err, true, *preserve, "KILL")
 	case <-time.After(2 * time.Second):
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return exitError{124}
 }
@@ -193,8 +208,9 @@ func gracePeriod(s string) time.Duration {
 }
 
 type timeoutProc struct {
-	cmd *exec.Cmd
-	job *trackedJob
+	cmd       *exec.Cmd
+	job       *trackedJob
+	afterWait func()
 }
 
 // epipeErr is returned by gateWriter after the timeout trips, so
@@ -327,18 +343,24 @@ func startTimeoutProc(ctx context.Context, hc interp.HandlerContext, cmdArgs []s
 	c.Stderr = hc.Stderr
 	c.Dir = hc.Dir
 	c.Env = shellExecEnv(hc)
+	afterStart, afterWait := interp.PrepareExecStdio(c)
 	if err := c.Start(); err != nil {
+		afterWait()
 		fmt.Fprintf(hc.Stderr, "timeout: failed to run command '%s': %v\n", rawCmd, err)
 		if os.IsNotExist(err) {
 			return nil, exitError{127}
 		}
 		return nil, exitError{126}
 	}
+	afterStart()
 	j := jobsFromContext(ctx).track(c, cmdArgs)
-	return &timeoutProc{cmd: c, job: j}, nil
+	return &timeoutProc{cmd: c, job: j, afterWait: afterWait}, nil
 }
 
 func (p *timeoutProc) wait() error {
+	if p.afterWait != nil {
+		defer p.afterWait()
+	}
 	var err error
 	if p.job != nil {
 		<-p.job.done

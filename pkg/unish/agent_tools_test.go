@@ -588,11 +588,14 @@ func TestFlockContentionTimeoutSharedAndFD(t *testing.T) {
 	}
 
 	// 3. Release lock asynchronously after 100ms while `flock -w 3` waits; must acquire and run `-c` script!
+	unlockDone := make(chan struct{})
 	go func() {
+		defer close(unlockDone)
 		time.Sleep(100 * time.Millisecond)
 		_ = unlockFlockFile(holder)
 	}()
 	out, stderr, err := runAgentScript(t, dir, `flock -w 3 job.lock -c 'echo acquired_ok'`)
+	<-unlockDone
 	if agentExitCode(err) != 0 || out != "acquired_ok\n" {
 		t.Fatalf("flock -w 3 after release failed: code=%d out=%q stderr=%q", agentExitCode(err), out, stderr)
 	}

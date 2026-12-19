@@ -11,9 +11,26 @@ import (
 	"time"
 
 	"mvdan.cc/sh/v3/interp"
-
-	"golang.org/x/term"
 )
+
+type lsColorModeKey struct{}
+
+func withLsColorMode(ctx context.Context, mode string) context.Context {
+	if mode == "" || mode == "never" {
+		return ctx
+	}
+	return context.WithValue(ctx, lsColorModeKey{}, mode)
+}
+
+func lsColorModeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return "never"
+	}
+	if mode, ok := ctx.Value(lsColorModeKey{}).(string); ok && mode != "" {
+		return mode
+	}
+	return "never"
+}
 
 func cmdLs(ctx context.Context, hc interp.HandlerContext, args []string) error {
 	if ctx.Err() != nil {
@@ -60,7 +77,7 @@ func cmdLs(ctx context.Context, hc interp.HandlerContext, args []string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		full := resolveHostPath(hc.Dir, name)
+		full := resolveHostPathCtx(ctx, hc.Dir, name)
 		fi, err := fsLstat(ctx, hc.Dir, "ls", name)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -118,7 +135,7 @@ func cmdLs(ctx context.Context, hc interp.HandlerContext, args []string) error {
 		if *comma {
 			var names2 []string
 			for _, e := range entries {
-				names2 = append(names2, lsDisplayName(e.Name(), filepath.Join(full, e.Name()), mustStat(ctx, hc.Dir, name, full, e), *classify, *quoted))
+				names2 = append(names2, lsDisplayName(ctx, hc.Stdout, e.Name(), filepath.Join(full, e.Name()), mustStat(ctx, hc.Dir, name, full, e), *classify, *quoted))
 			}
 			if _, werr := fmt.Fprintln(hc.Stdout, strings.Join(names2, ", ")); isPipeClosed(werr) {
 				return werr
@@ -126,7 +143,7 @@ func cmdLs(ctx context.Context, hc interp.HandlerContext, args []string) error {
 		} else if *cols || *across {
 			var names2 []string
 			for _, e := range entries {
-				names2 = append(names2, lsDisplayName(e.Name(), filepath.Join(full, e.Name()), mustStat(ctx, hc.Dir, name, full, e), *classify, *quoted))
+				names2 = append(names2, lsDisplayName(ctx, hc.Stdout, e.Name(), filepath.Join(full, e.Name()), mustStat(ctx, hc.Dir, name, full, e), *classify, *quoted))
 			}
 			if _, werr := fmt.Fprintln(hc.Stdout, strings.Join(names2, "  ")); isPipeClosed(werr) {
 				return werr
@@ -289,7 +306,10 @@ func (d *dotDirEntry) Name() string      { return d.name }
 func (d *dotDirEntry) IsDir() bool       { return true }
 func (d *dotDirEntry) Type() os.FileMode { return os.ModeDir }
 func (d *dotDirEntry) Info() (os.FileInfo, error) {
-	fi, err := fsStat(d.ctx, "", "ls", d.real)
+	if d.name == "." && d.fallback != nil {
+		return d.fallback, nil
+	}
+	fi, err := fsStat(withSpeculativeProbe(d.ctx), "", "ls", d.real)
 	if err != nil {
 		if d.fallback != nil {
 			return d.fallback, nil
@@ -321,9 +341,10 @@ func readDirSorted(ctx context.Context, baseDir, rawDir, fullDir string, dirFi o
 		entries = filtered
 	}
 	if hookActive {
+		probeCtx := withSpeculativeProbe(ctx)
 		allowed := entries[:0:0]
 		for _, e := range entries {
-			if _, lerr := checkFSNoFollowLeaf(ctx, baseDir, "ls", filepath.Join(rawDir, e.Name()), OpStat); lerr == nil {
+			if _, lerr := checkFSNoFollowLeaf(probeCtx, baseDir, "ls", filepath.Join(rawDir, e.Name()), OpStat); lerr == nil {
 				allowed = append(allowed, e)
 			}
 		}
@@ -422,7 +443,7 @@ func printLsEntry(ctx context.Context, hc interp.HandlerContext, baseDir, rawEnt
 		name += lsIndicator(fi)
 	}
 	wrap := func(s string) string {
-		if code := lsColorCode(fi, display); lsColorWanted() && code != "" {
+		if code := lsColorCode(fi, display); lsColorWanted(ctx, hc.Stdout) && code != "" {
 			return "\x1b[" + code + "m" + s + "\x1b[0m"
 		}
 		return s
@@ -510,12 +531,12 @@ func lsSize(fi os.FileInfo, human bool) string {
 }
 
 // lsColorWanted reports whether ANSI colors should be emitted.
-func lsColorWanted() bool {
-	switch lsColorMode {
+func lsColorWanted(ctx context.Context, out any) bool {
+	switch lsColorModeFromContext(ctx) {
 	case "always":
 		return true
 	case "auto":
-		return term.IsTerminal(1)
+		return isAnyTTY(out)
 	}
 	return false
 }
@@ -544,7 +565,7 @@ func lsColorCode(fi os.FileInfo, name string) string {
 	return ""
 }
 
-func lsDisplayName(display, full string, fi os.FileInfo, classify, quoted bool) string {
+func lsDisplayName(ctx context.Context, out any, display, full string, fi os.FileInfo, classify, quoted bool) string {
 	name := display
 	if quoted {
 		name = fmt.Sprintf("%q", display)
@@ -552,7 +573,7 @@ func lsDisplayName(display, full string, fi os.FileInfo, classify, quoted bool) 
 	if classify && fi != nil {
 		name += lsIndicator(fi)
 	}
-	if code := lsColorCode(fi, display); lsColorWanted() && code != "" {
+	if code := lsColorCode(fi, display); lsColorWanted(ctx, out) && code != "" {
 		return "\x1b[" + code + "m" + name + "\x1b[0m"
 	}
 	return name
@@ -561,7 +582,7 @@ func lsDisplayName(display, full string, fi os.FileInfo, classify, quoted bool) 
 func printLsEntryInode(ctx context.Context, hc interp.HandlerContext, baseDir, rawEntry, display, full string, fi os.FileInfo, long, human, classify, quoted, inode bool, timeStyle string) error {
 	lookupIno := func() string {
 		if display == "." || display == ".." {
-			if _, err := fsStat(ctx, "", "ls", full); err == nil {
+			if _, err := fsStat(withSpeculativeProbe(ctx), "", "ls", full); err == nil {
 				return fmt.Sprintf("%d", inodeOf(full))
 			}
 			return "?"
@@ -572,7 +593,7 @@ func printLsEntryInode(ctx context.Context, hc interp.HandlerContext, baseDir, r
 		return "?"
 	}
 	if inode && !long {
-		_, err := fmt.Fprintf(hc.Stdout, "%s %s\n", lookupIno(), lsDisplayName(display, full, fi, classify, quoted))
+		_, err := fmt.Fprintf(hc.Stdout, "%s %s\n", lookupIno(), lsDisplayName(ctx, hc.Stdout, display, full, fi, classify, quoted))
 		return err
 	}
 	if inode && long {

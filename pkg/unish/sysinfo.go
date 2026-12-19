@@ -1325,13 +1325,17 @@ func runSysSubcommand(ctx context.Context, hc interp.HandlerContext, wrapperName
 	c.Stdout = hc.Stdout
 	c.Stderr = hc.Stderr
 	c.Env = childEnv
+	afterStart, afterWait := interp.PrepareExecStdio(c)
 	if err := c.Start(); err != nil {
+		afterWait()
 		fmt.Fprintf(hc.Stderr, "%v\n", err)
 		if os.IsNotExist(err) {
 			return exitError{127}
 		}
 		return exitError{126}
 	}
+	afterStart()
+	defer afterWait()
 	if hasNice {
 		setProcNice(c.Process.Pid, currentNice()+niceAdjust)
 	}

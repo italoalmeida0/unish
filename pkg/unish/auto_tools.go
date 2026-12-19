@@ -400,7 +400,7 @@ func cmdFlock(ctx context.Context, hc interp.HandlerContext, args []string) erro
 			_, _ = fmt.Fprintf(hc.Stderr, "flock: bad file descriptor: %s\n", lockTarget)
 			return exitError{2}
 		}
-		if (CapabilityHookFromContext(ctx) != nil || !standaloneCLIMode.Load()) && stdioOSFile(fd, hc) == nil {
+		if (CapabilityHookFromContext(ctx) != nil || !isStandaloneCLI(ctx)) && stdioOSFile(fd, hc) == nil {
 			_, _ = fmt.Fprintf(hc.Stderr, "flock: bad file descriptor: %d\n", fd)
 			return exitError{1}
 		}

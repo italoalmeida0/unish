@@ -83,7 +83,7 @@ func cmdKillNetproc(ctx context.Context, hc interp.HandlerContext, args []string
 		return flag.ErrHelp
 	}
 	jt := jobsFromContext(ctx)
-	embeddedOrJailed := !standaloneCLIMode.Load() || CapabilityHookFromContext(ctx) != nil
+	embeddedOrJailed := !isStandaloneCLI(ctx) || CapabilityHookFromContext(ctx) != nil
 	code := 0
 	for _, p := range pids {
 		if selfPID(p) {

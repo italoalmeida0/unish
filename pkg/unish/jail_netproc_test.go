@@ -846,7 +846,7 @@ func TestConcurrentSessions_PerContextJobTableIsolation(t *testing.T) {
 	readyB := filepath.Join(dirB, "b.pid")
 
 	// Create two persistent Runner instances (simulating two concurrent unish.Session instances).
-	makeRunner := func(dir string, envExtra []string, out, serr *bytes.Buffer) *interp.Runner {
+	makeRunner := func(dir string, envExtra []string, out, serr io.Writer) *interp.Runner {
 		r, rerr := interp.New(
 			interp.StdIO(nil, out, serr),
 			interp.Dir(dir),
@@ -862,15 +862,15 @@ func TestConcurrentSessions_PerContextJobTableIsolation(t *testing.T) {
 		return r
 	}
 
-	var outA, errA, outB, errB bytes.Buffer
+	var outA, errA, outB, errB syncCaptureWriter
 	envA := append(os.Environ(), "UNISH_NETPROC_HELPER=1", "PATH="+dirA)
 	envB := append(os.Environ(), "UNISH_NETPROC_HELPER=1", "PATH="+dirB)
 	rA := makeRunner(dirA, envA, &outA, &errA)
 	rB := makeRunner(dirB, envB, &outB, &errB)
 
-	runStep := func(ctx context.Context, r *interp.Runner, out, serr *bytes.Buffer, codeSrc string) (string, string, int) {
-		out.Reset()
-		serr.Reset()
+	runStep := func(ctx context.Context, r *interp.Runner, out, serr *syncCaptureWriter, codeSrc string) (string, string, int) {
+		out.reset(nil)
+		serr.reset(nil)
 		prog, perr := syntax.NewParser().Parse(strings.NewReader(codeSrc), "step.sh")
 		if perr != nil {
 			t.Fatalf("parse: %v", perr)

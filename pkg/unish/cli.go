@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -253,22 +254,94 @@ func cliTTYApprover(ctx context.Context, req AccessRequest) (Decision, error) {
 	}
 }
 
+func isAnyTTY(v any) bool {
+	if v == nil {
+		return false
+	}
+	if t, ok := v.(interface{ IsTTY() bool }); ok {
+		return t.IsTTY()
+	}
+	if f, ok := v.(*os.File); ok {
+		return termIsTTY(f)
+	}
+	return false
+}
+
+// CLIConfig configures an embedded or standalone unish CLI invocation via RunCLIWith.
+type CLIConfig struct {
+	Version string
+	Args    []string
+	WorkDir string
+	Env     []string
+	// InheritEnv controls whether Env overlays os.Environ() (nil defaults to true).
+	InheritEnv *bool
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
+	// Jail and Hook attach pre-built capability enforcement to the CLI invocation.
+	// If Jail is nil and CLI flags (--jail, --net, etc.) are passed in Args, a
+	// Jail is constructed from those flags automatically.
+	Jail *Jail
+	Hook CapabilityHook
+	// AllowSelfExec allows background builtins in unjailed runs to re-exec
+	// os.Executable() with SelfExecArgs followed by "-c <cmd>" so $! is a real
+	// OS PID. RunCLI sets this true; RunCLIWith defaults false so multi-call
+	// binaries never accidentally re-exec themselves with bare "-c".
+	AllowSelfExec bool
+	// SelfExecArgs optionally specifies leading flags prepended before "-c"
+	// when AllowSelfExec is true (e.g. []string{"--sh"} for a multi-call binary).
+	SelfExecArgs []string
+	// InstallSignals installs OS signal handlers (INT/TERM/HUP/QUIT) for the
+	// duration of the invocation. RunCLI sets this true; RunCLIWith defaults
+	// false so embedded callers control cancellation via ctx.
+	InstallSignals bool
+}
+
 // RunCLI executes the standalone unish command-line interface using a fresh
 // local FlagSet so importing package unish never pollutes global flag state.
 func RunCLI(version string, args []string) int {
-	prevCLI := standaloneCLIMode.Swap(true)
-	defer standaloneCLIMode.Store(prevCLI)
+	return RunCLIWith(context.Background(), CLIConfig{
+		Version:        version,
+		Args:           args,
+		Stdin:          os.Stdin,
+		Stdout:         os.Stdout,
+		Stderr:         os.Stderr,
+		AllowSelfExec:  true,
+		InstallSignals: true,
+	})
+}
+
+// RunCLIWith executes the unish CLI interface with explicit context, stdio,
+// working directory, environment, and capability hooks without mutating
+// process-global flags or standalone CLI mode state.
+func RunCLIWith(parentCtx context.Context, cfg CLIConfig) int {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	inReader := cfg.Stdin
+	if inReader == nil {
+		inReader = os.Stdin
+	}
+	outWriter := cfg.Stdout
+	if outWriter == nil {
+		outWriter = os.Stdout
+	}
+	errWriter := cfg.Stderr
+	if errWriter == nil {
+		errWriter = os.Stderr
+	}
 
 	progName := "unish"
 	var rawArgs []string
-	if len(args) > 0 {
-		if args[0] != "" {
-			progName = args[0]
+	if len(cfg.Args) > 0 {
+		if cfg.Args[0] != "" {
+			progName = cfg.Args[0]
 		}
-		rawArgs = args[1:]
+		rawArgs = cfg.Args[1:]
 	}
 
 	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
+	fs.SetOutput(errWriter)
 	command := fs.String("c", "", "entire bash command to run")
 	interactiveFlag := fs.Bool("i", false, "force interactive shell")
 	harnessFlag := fs.Bool("harness", false, "run persistent JSONL AI-agent harness server over stdio")
@@ -299,7 +372,7 @@ func RunCLI(version string, args []string) int {
 
 	if err := fs.Parse(rawArgs); err != nil {
 		if showVersion {
-			fmt.Println("unish " + versionString(version))
+			fmt.Fprintln(outWriter, "unish "+versionString(cfg.Version))
 			return 0
 		}
 		if errors.Is(err, flag.ErrHelp) {
@@ -308,7 +381,7 @@ func RunCLI(version string, args []string) int {
 		return 2
 	}
 	if showVersion {
-		fmt.Println("unish " + versionString(version))
+		fmt.Fprintln(outWriter, "unish "+versionString(cfg.Version))
 		return 0
 	}
 
@@ -319,35 +392,78 @@ func RunCLI(version string, args []string) int {
 		}
 	})
 
-	jail, err := buildCLIJail(jf, *harnessFlag)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "unish:", err)
-		return 2
+	jail := cfg.Jail
+	if jail == nil {
+		var jerr error
+		jail, jerr = buildCLIJail(jf, *harnessFlag)
+		if jerr != nil {
+			fmt.Fprintln(errWriter, "unish:", jerr)
+			return 2
+		}
+	}
+	hook := cfg.Hook
+	if hook == nil && jail != nil {
+		hook = jail
+	}
+	if jail == nil {
+		if j, ok := hook.(*Jail); ok {
+			jail = j
+		}
+	}
+
+	inheritEnv := true
+	if cfg.InheritEnv != nil {
+		inheritEnv = *cfg.InheritEnv
 	}
 
 	if *harnessFlag {
 		var sessOpts []SessionOption
+		if cfg.WorkDir != "" {
+			sessOpts = append(sessOpts, WithWorkDir(cfg.WorkDir))
+		}
+		if !inheritEnv {
+			sessOpts = append(sessOpts, WithInheritEnv(false))
+		}
+		if len(cfg.Env) > 0 {
+			sessOpts = append(sessOpts, WithEnv(cfg.Env))
+		}
 		if jail != nil {
 			sessOpts = append(sessOpts, WithJail(jail))
 		}
-		if err := RunHarness(context.Background(), os.Stdin, os.Stdout, sessOpts...); err != nil {
-			fmt.Fprintln(os.Stderr, "unish --harness:", err)
+		if hook != nil && hook != CapabilityHook(jail) {
+			sessOpts = append(sessOpts, WithHook(hook))
+		}
+		if err := RunHarness(parentCtx, inReader, outWriter, sessOpts...); err != nil {
+			fmt.Fprintln(errWriter, "unish --harness:", err)
 			return 1
 		}
 		return 0
 	}
 
-	var src, name string
-	var params []string
-	if *interactiveFlag && !hasCommandFlag && len(fs.Args()) == 0 {
-		if jail != nil {
-			return runJailedInteractive(jail, os.Stdin, os.Stdout, os.Stderr, termIsTTY(os.Stdout))
-		}
+	runHostInteractive := func() int {
+		prev := standaloneCLIMode.Swap(true)
+		defer standaloneCLIMode.Store(prev)
 		return runInteractive()
 	}
 
-	startDir := ""
-	if jail != nil {
+	var src, name string
+	var params []string
+	if *interactiveFlag && !hasCommandFlag && len(fs.Args()) == 0 {
+		if jail != nil || hook != nil {
+			return runJailedInteractiveWith(jail, hook, cfg.WorkDir, inReader, outWriter, errWriter, isAnyTTY(outWriter))
+		}
+		return runHostInteractive()
+	}
+
+	startDir := strings.TrimSpace(cfg.WorkDir)
+	if startDir != "" {
+		if resolvedDir, derr := resolveInitialSessionDir(startDir, jail); derr == nil {
+			startDir = resolvedDir
+		} else {
+			fmt.Fprintln(errWriter, "bash:", derr)
+			return 1
+		}
+	} else if jail != nil {
 		if resolvedDir, derr := resolveInitialSessionDir("", jail); derr == nil {
 			startDir = resolvedDir
 		}
@@ -370,40 +486,42 @@ func RunCLI(version string, args []string) int {
 		if len(rest) > 0 {
 			var data []byte
 			var rerr error
-			if jail != nil {
-				jctx := WithCapabilityHook(context.Background(), jail)
+			if hook != nil {
+				jctx := WithCapabilityHook(parentCtx, hook)
 				data, rerr = fsReadFile(jctx, startDir, "unish", rest[0])
 			} else {
-				data, rerr = os.ReadFile(rest[0])
+				data, rerr = os.ReadFile(resolveHostPath(startDir, rest[0]))
 			}
 			if rerr != nil {
 				if errors.Is(rerr, os.ErrPermission) {
-					fmt.Fprintf(os.Stderr, "bash: %s: %v\n", rest[0], rerr)
+					fmt.Fprintf(errWriter, "bash: %s: %v\n", rest[0], rerr)
 					return 126
 				}
-				fmt.Fprintf(os.Stderr, "bash: %s: No such file or directory\n", rest[0])
+				fmt.Fprintf(errWriter, "bash: %s: No such file or directory\n", rest[0])
 				return 127
 			}
 			src = string(data)
 			name = rest[0]
 			params = rest[1:]
-		} else if termIsTTY(os.Stdin) {
+		} else if isAnyTTY(inReader) {
 			// No args and stdin is a real terminal TTY: start the interactive
 			// shell (like bash with no args). Non-TTY char devices such as
 			// /dev/null or NUL must NOT enter the interactive REPL.
-			if jail != nil {
-				return runJailedInteractive(jail, os.Stdin, os.Stdout, os.Stderr, termIsTTY(os.Stdout))
+			if jail != nil || hook != nil {
+				return runJailedInteractiveWith(jail, hook, startDir, inReader, outWriter, errWriter, isAnyTTY(outWriter))
 			}
-			return runInteractive()
+			return runHostInteractive()
 		} else {
-			if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-				fmt.Fprintln(os.Stderr, "usage: unish -c \"command\" | unish script.sh [args] | unish < script")
-				fs.PrintDefaults()
-				return 2
+			if f, ok := inReader.(*os.File); ok {
+				if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+					fmt.Fprintln(errWriter, "usage: unish -c \"command\" | unish script.sh [args] | unish < script")
+					fs.PrintDefaults()
+					return 2
+				}
 			}
-			data, err := io.ReadAll(os.Stdin)
+			data, err := io.ReadAll(inReader)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "bash:", err)
+				fmt.Fprintln(errWriter, "bash:", err)
 				return 1
 			}
 			src = string(data)
@@ -419,21 +537,35 @@ func RunCLI(version string, args []string) int {
 	if err != nil {
 		// Parse errors already carry "name:line:col:" (e.g. bash:1:10: ...),
 		// like bash's "bash: -c: line 1: ..."; print raw, no double prefix.
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(errWriter, err)
 		return 2
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
-	if jail != nil {
-		ctx = WithCapabilityHook(ctx, jail)
+	if cfg.AllowSelfExec || len(cfg.SelfExecArgs) > 0 {
+		ctx = withStandaloneCLI(ctx, cfg.SelfExecArgs)
+	}
+	if hook != nil {
+		ctx = WithCapabilityHook(ctx, hook)
 		ctx = withChdirApprovalStore(ctx)
 	}
 
 	var runnerOpts []interp.RunnerOption
-	if jail == nil {
-		runnerOpts = []interp.RunnerOption{
-			interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
+	if !inheritEnv || len(cfg.Env) > 0 {
+		var envPairs []string
+		if inheritEnv {
+			envPairs = append(envPairs, os.Environ()...)
+		}
+		envPairs = append(envPairs, cfg.Env...)
+		runnerOpts = append(runnerOpts, interp.Env(expand.ListEnviron(envPairs...)))
+	}
+	if hook == nil {
+		if startDir != "" {
+			runnerOpts = append(runnerOpts, interp.Dir(startDir))
+		}
+		runnerOpts = append(runnerOpts,
+			interp.StdIO(inReader, outWriter, errWriter),
 			interp.CallHandler(callOverride),
 			interp.OpenHandler(shellOpenHandler()),
 			interp.ReadDirHandler2(shellReadDirHandler()),
@@ -444,7 +576,7 @@ func RunCLI(version string, args []string) int {
 				extraHandler,
 			),
 			interp.ProcSubstHandler(procSubstHandler),
-		}
+		)
 	} else {
 		ensureSessionExtrasRegistered()
 		cliJobs := NewJobTable()
@@ -452,9 +584,14 @@ func RunCLI(version string, args []string) int {
 		cliSess := &Session{
 			sessCtx:    ctx,
 			jail:       jail,
-			hook:       jail,
+			hook:       hook,
 			jobTable:   cliJobs,
-			inheritEnv: true,
+			inheritEnv: inheritEnv,
+		}
+		if !inheritEnv || len(cfg.Env) > 0 {
+			em, eo := buildInitialSessionEnv(SessionConfig{InheritEnv: inheritEnv, Env: cfg.Env}, startDir, nil)
+			cliSess.baseEnv = em
+			cliSess.baseEnvOrder = eo
 		}
 		ctx = WithJobTable(ctx, cliJobs)
 		ctx = withSessionInContext(ctx, cliSess)
@@ -464,7 +601,7 @@ func RunCLI(version string, args []string) int {
 			runnerOpts = append(runnerOpts, interp.Dir(startDir))
 		}
 		runnerOpts = append(runnerOpts,
-			interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
+			interp.StdIO(inReader, outWriter, errWriter),
 			interp.OpenHandler(cliSess.openHandler),
 			interp.ReadDirHandler2(cliSess.readDirHandler),
 			interp.StatHandler(cliSess.statHandler),
@@ -483,43 +620,45 @@ func RunCLI(version string, args []string) int {
 	}
 	r, err := interp.New(runnerOpts...)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "bash:", err)
+		fmt.Fprintln(errWriter, "bash:", err)
 		return 1
 	}
-	if jail != nil {
-		registerRunnerCompletionHook(r, jail)
+	if hook != nil {
+		registerRunnerCompletionHook(r, hook)
 		defer unregisterRunnerCompletionHook(r)
 	}
 
-	// Let kill enqueue signals for this runner's own traps.
-	setActiveRunner(r)
-	defer setActiveRunner(nil)
+	if cfg.InstallSignals {
+		// Let kill enqueue signals for this runner's own traps.
+		setActiveRunner(r)
+		defer setActiveRunner(nil)
 
-	// Ctrl-C: run the script's INT trap when it has one (bash semantics),
-	// otherwise interrupt the shell like before.
-	sigCh := make(chan os.Signal, 1)
-	// Catch the signals a script can trap, not just Ctrl-C: bash runs the
-	// INT/TERM/HUP/QUIT trap when the shell receives one. Without Notify the
-	// default action kills the process before any trap can run.
-	signal.Notify(sigCh, trapSignals()...)
-	defer signal.Stop(sigCh)
-	sigDone := make(chan struct{})
-	defer close(sigDone)
-	go func() {
-		for {
-			select {
-			case <-sigDone:
-				return
-			case sig := <-sigCh:
-				// setSigTrap already registered signal.Notify(r.sigCh, sig);
-				// checking TrapRegistered avoids queueing OS signals twice.
-				if r.TrapRegistered(sig) {
-					continue
+		// Ctrl-C: run the script's INT trap when it has one (bash semantics),
+		// otherwise interrupt the shell like before.
+		sigCh := make(chan os.Signal, 1)
+		// Catch the signals a script can trap, not just Ctrl-C: bash runs the
+		// INT/TERM/HUP/QUIT trap when the shell receives one. Without Notify the
+		// default action kills the process before any trap can run.
+		signal.Notify(sigCh, trapSignals()...)
+		defer signal.Stop(sigCh)
+		sigDone := make(chan struct{})
+		defer close(sigDone)
+		go func() {
+			for {
+				select {
+				case <-sigDone:
+					return
+				case sig := <-sigCh:
+					// setSigTrap already registered signal.Notify(r.sigCh, sig);
+					// checking TrapRegistered avoids queueing OS signals twice.
+					if r.TrapRegistered(sig) {
+						continue
+					}
+					cancel()
 				}
-				cancel()
 			}
-		}
-	}()
+		}()
+	}
 
 	if err := r.Run(ctx, prog); err != nil {
 		var es interp.ExitStatus
@@ -532,7 +671,7 @@ func RunCLI(version string, args []string) int {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return 124
 		}
-		fmt.Fprintln(os.Stderr, "bash:", err)
+		fmt.Fprintln(errWriter, "bash:", err)
 		return 1
 	}
 	return 0
@@ -541,12 +680,25 @@ func RunCLI(version string, args []string) int {
 // runJailedInteractive runs an interactive statement loop inside a jailed
 // Session without reading or writing host ~/.unishrc or ~/.unish_history.
 func runJailedInteractive(jail *Jail, in io.Reader, out, errOut io.Writer, showPrompt bool) int {
-	sess, err := NewSession(
-		WithJail(jail),
+	return runJailedInteractiveWith(jail, nil, "", in, out, errOut, showPrompt)
+}
+
+func runJailedInteractiveWith(jail *Jail, hook CapabilityHook, workDir string, in io.Reader, out, errOut io.Writer, showPrompt bool) int {
+	opts := []SessionOption{
 		WithStdin(in),
 		WithStdout(out),
 		WithStderr(errOut),
-	)
+	}
+	if workDir != "" {
+		opts = append(opts, WithWorkDir(workDir))
+	}
+	if jail != nil {
+		opts = append(opts, WithJail(jail))
+	}
+	if hook != nil && hook != CapabilityHook(jail) {
+		opts = append(opts, WithHook(hook))
+	}
+	sess, err := NewSession(opts...)
 	if err != nil {
 		fmt.Fprintln(errOut, "bash:", err)
 		return 1
